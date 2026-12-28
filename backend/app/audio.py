@@ -1,37 +1,180 @@
-"""Audio preprocessing and feature extraction tuned for damped (clay-backed) Hi-Lo cups.
+"""Audio preprocessing and feature extraction using pure NumPy + SciPy + SoundFile.
 
-v2 adds:
+Replaces librosa/numba to eliminate 50s+ JIT compilation freezes on low-CPU (0.15 CPU) servers.
+Tuned for clay-damped Hi-Lo cups:
 - Pre-normalization signal quality diagnostics (quiet / too_short / good)
 - Settle-phase acoustic slice (last 35% of the clip) to capture dice final landing
-- Impulse / impact timing features via onset detection (count, rate, IOI, last impact)
+- Impulse / impact timing features via onset peak detection
 - Sub-band STFT energy ratios (50-300 Hz thud, 300-1200 Hz roll, 1200-4000 Hz clack)
 """
 
 from __future__ import annotations
 
 import io
+import math
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-import librosa
 import numpy as np
 import soundfile as sf
+from scipy.fft import dct
+from scipy.signal import find_peaks, resample_poly, stft
 
 TARGET_SR = 16000
+N_FFT = 512
+HOP_LENGTH = 256
+N_MELS = 40
+FMIN = 50.0
+FMAX = 4000.0
 
 
-def convert_to_wav_16k(raw_bytes: bytes, filename: str = "audio.webm") -> bytes:
-    """Convert uploaded browser audio (webm/ogg/mp4/wav) to 16kHz mono WAV."""
+def _resample_audio(y: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    if orig_sr == target_sr or y.size == 0:
+        return y.astype(np.float32)
+    g = math.gcd(target_sr, orig_sr)
+    up = target_sr // g
+    down = orig_sr // g
+    return resample_poly(y.astype(np.float32), up, down).astype(np.float32)
+
+
+def _trim_silence(y: np.ndarray, top_db: float = 35.0, frame_len: int = 512, hop_len: int = 256) -> np.ndarray:
+    if y.size < frame_len:
+        return y
+    num_frames = 1 + (y.size - frame_len) // hop_len
+    frames = np.lib.stride_tricks.as_strided(
+        y,
+        shape=(num_frames, frame_len),
+        strides=(y.strides[0] * hop_len, y.strides[0]),
+    )
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    peak_rms = float(np.max(rms)) if rms.size else 0.0
+    if peak_rms <= 1e-8:
+        return y
+    thresh = peak_rms * (10.0 ** (-top_db / 20.0))
+    active = np.where(rms >= thresh)[0]
+    if active.size == 0:
+        return y
+    start = int(active[0] * hop_len)
+    end = int(min(y.size, active[-1] * hop_len + frame_len))
+    return y[start:end]
+
+
+def _hz_to_mel(hz: np.ndarray | float) -> np.ndarray:
+    return 2595.0 * np.log10(1.0 + np.asarray(hz, dtype=np.float64) / 700.0)
+
+
+def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
+    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+def _mel_filterbank(
+    sr: int,
+    n_fft: int = N_FFT,
+    n_mels: int = N_MELS,
+    fmin: float = FMIN,
+    fmax: float = FMAX,
+) -> np.ndarray:
+    n_freqs = n_fft // 2 + 1
+    freqs = np.linspace(0.0, sr / 2.0, n_freqs, dtype=np.float64)
+    mel_points = np.linspace(_hz_to_mel(fmin), _hz_to_mel(fmax), n_mels + 2)
+    hz_points = _mel_to_hz(mel_points)
+
+    fb = np.zeros((n_mels, n_freqs), dtype=np.float64)
+    for m in range(n_mels):
+        f_left, f_center, f_right = hz_points[m], hz_points[m + 1], hz_points[m + 2]
+        left_slope = (freqs - f_left) / max(f_center - f_left, 1e-8)
+        right_slope = (f_right - freqs) / max(f_right - f_center, 1e-8)
+        fb[m] = np.maximum(0.0, np.minimum(left_slope, right_slope))
+    # Area normalization
+    enorm = 2.0 / np.maximum(hz_points[2 : n_mels + 2] - hz_points[:n_mels], 1e-8)
+    fb *= enorm[:, np.newaxis]
+    return fb.astype(np.float32)
+
+
+# Precompute mel filterbank once at module import (fast, ~160 KB)
+_MEL_FB = _mel_filterbank(TARGET_SR, N_FFT, N_MELS, FMIN, FMAX)
+
+
+def _compute_mfcc(power_spec: np.ndarray, n_mfcc: int) -> np.ndarray:
+    mel_energy = np.maximum(_MEL_FB @ power_spec, 1e-10)
+    log_mel = np.log(mel_energy)
+    coeffs = dct(log_mel, type=2, axis=0, norm="ortho")
+    return coeffs[:n_mfcc].astype(np.float32)
+
+
+def _compute_delta(feat_2d: np.ndarray) -> np.ndarray:
+    if feat_2d.shape[1] < 2:
+        return np.zeros_like(feat_2d, dtype=np.float32)
+    return np.gradient(feat_2d, axis=1).astype(np.float32)
+
+
+def _compute_spectral_contrast(mag: np.ndarray, freqs: np.ndarray, n_bands: int = 6) -> np.ndarray:
+    edges = np.geomspace(FMIN, FMAX, n_bands + 1)
+    bands: list[np.ndarray] = []
+    for i in range(n_bands):
+        low, high = edges[i], edges[i + 1]
+        if i == n_bands - 1:
+            mask = (freqs >= low) & (freqs <= high)
+        else:
+            mask = (freqs >= low) & (freqs < high)
+        if not np.any(mask):
+            bands.append(np.zeros(mag.shape[1], dtype=np.float32))
+            continue
+        sub = np.log1p(mag[mask, :])
+        peak = np.percentile(sub, 90, axis=0)
+        valley = np.percentile(sub, 10, axis=0)
+        bands.append((peak - valley).astype(np.float32))
+    return np.vstack(bands)
+
+
+def _frame_zcr_and_rms(y: np.ndarray, frame_len: int = N_FFT, hop_len: int = HOP_LENGTH) -> tuple[np.ndarray, np.ndarray]:
+    if y.size < frame_len:
+        y = np.pad(y, (0, frame_len - y.size), mode="constant")
+    num_frames = 1 + (y.size - frame_len) // hop_len
+    frames = np.lib.stride_tricks.as_strided(
+        y,
+        shape=(num_frames, frame_len),
+        strides=(y.strides[0] * hop_len, y.strides[0]),
+    )
+    rms = np.sqrt(np.mean(frames * frames, axis=1)).astype(np.float32)
+    signs = np.signbit(frames)
+    zcr = np.mean(signs[:, 1:] != signs[:, :-1], axis=1).astype(np.float32)
+    return zcr, rms
+
+
+def _compute_stft(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    freqs, _, zxx = stft(
+        y,
+        fs=sr,
+        nperseg=N_FFT,
+        noverlap=N_FFT - HOP_LENGTH,
+        boundary="zeros",
+        padded=True,
+    )
+    mag = np.abs(zxx).astype(np.float32)
+    power = (mag * mag).astype(np.float32)
+    return freqs.astype(np.float32), mag, power
+
+
+def _compute_onset_env(power: np.ndarray) -> np.ndarray:
+    if power.shape[1] < 2:
+        return np.zeros(1, dtype=np.float32)
+    diff = np.diff(np.log1p(power), axis=1)
+    env = np.mean(np.maximum(0.0, diff), axis=0)
+    return env.astype(np.float32)
+
+
+def convert_to_wav_16k(raw_bytes: bytes, filename: str = "audio.wav") -> bytes:
+    """Convert uploaded browser audio to 16kHz mono 16-bit PCM WAV using SoundFile + SciPy."""
     try:
         data, sr = sf.read(io.BytesIO(raw_bytes), always_2d=False)
         if data.ndim > 1:
             data = np.mean(data, axis=1)
-        if sr != TARGET_SR:
-            data = librosa.resample(data.astype(np.float32), orig_sr=sr, target_sr=TARGET_SR)
+        data_f32 = _resample_audio(data.astype(np.float32), int(sr), TARGET_SR)
         out = io.BytesIO()
-        sf.write(out, data.astype(np.float32), TARGET_SR, format="WAV", subtype="PCM_16")
+        sf.write(out, data_f32, TARGET_SR, format="WAV", subtype="PCM_16")
         return out.getvalue()
     except Exception:
         pass
@@ -64,25 +207,22 @@ def convert_to_wav_16k(raw_bytes: bytes, filename: str = "audio.webm") -> bytes:
 
 
 def load_and_preprocess(wav_path: Path | str) -> tuple[np.ndarray, int, dict[str, Any]]:
-    """Load WAV, measure raw signal stats, trim silence, pad short clips, normalize, and pre-emphasize.
-
-    Clay-damped cups produce quieter, muffled impacts; gentle trimming + peak normalization
-    ensures consistent signal energy before feature extraction.
-    """
-    y, sr = librosa.load(str(wav_path), sr=TARGET_SR, mono=True)
+    """Load WAV, measure raw signal stats, trim silence, normalize, pre-emphasize, and pad."""
+    data, sr = sf.read(str(wav_path), always_2d=False)
+    if data.ndim > 1:
+        data = np.mean(data, axis=1)
+    y = _resample_audio(data.astype(np.float32), int(sr), TARGET_SR)
     if y.size == 0:
         raise ValueError("Empty audio file")
 
-    # Trim silence gently (top_db=35 preserves soft muffled dice taps)
-    y_trimmed, _ = librosa.effects.trim(y, top_db=35)
-    if y_trimmed.size >= int(0.15 * sr):
+    y_trimmed = _trim_silence(y, top_db=35.0)
+    if y_trimmed.size >= int(0.15 * TARGET_SR):
         y = y_trimmed
 
-    # Measure raw quality BEFORE normalization and padding
     raw_peak = float(np.max(np.abs(y)))
-    raw_rms = float(np.sqrt(np.mean(y ** 2))) if y.size else 0.0
+    raw_rms = float(np.sqrt(np.mean(y * y))) if y.size else 0.0
     raw_rms_db = float(20.0 * np.log10(max(raw_rms, 1e-6)))
-    duration_sec = float(len(y) / sr)
+    duration_sec = float(len(y) / TARGET_SR)
 
     if duration_sec < 0.25:
         signal_quality = "too_short"
@@ -98,50 +238,42 @@ def load_and_preprocess(wav_path: Path | str) -> tuple[np.ndarray, int, dict[str
         "signal_quality": signal_quality,
     }
 
-    # Peak normalization
     if raw_peak > 1e-6:
         y = y / raw_peak
 
-    # Light pre-emphasis to lift muffled high-mid transients
-    y = librosa.effects.preemphasis(y, coef=0.95)
+    # Pre-emphasis to lift muffled high-mid transients from clay-damped cups
+    y = np.append(y[0], y[1:] - 0.95 * y[:-1]).astype(np.float32)
 
-    # Ensure minimum 0.5s length so librosa.feature.delta(width=9) always has >= 9 STFT frames
-    min_samples = int(0.5 * sr)
+    min_samples = int(0.5 * TARGET_SR)
     if y.size < min_samples:
         y = np.pad(y, (0, min_samples - y.size), mode="constant")
 
-    return y, sr, raw_stats
+    return y, TARGET_SR, raw_stats
 
 
 def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, dict[str, Any]]:
-    """Extract v2 acoustic feature vector and human-readable diagnostics.
-
-    Includes:
-    1. Full-clip: 20 MFCCs (mean, std) + 20 Delta MFCCs (mean, std) [50-4000 Hz],
-       7 Spectral Contrast bands (mean, std), centroid/bandwidth/rolloff/ZCR/RMS (mean, std),
-       onset_env (mean, std, max), duration_sec.
-    2. Settle-phase slice (last 35% of y, padded to >= 0.25s, NO delta):
-       13 MFCCs (mean, std) + settle onset (mean, max), settle centroid mean, settle RMS mean.
-    3. Impulse / impact timing features:
-       impact_count, impact_rate, mean_ioi, std_ioi, last_impact_ratio.
-    4. Sub-band STFT energy ratios:
-       low_band_ratio (50-300 Hz), mid_band_ratio (300-1200 Hz),
-       high_band_ratio (1200-4000 Hz), settle_energy_ratio.
-    """
+    """Extract v3 pure-SciPy acoustic feature vector and human-readable diagnostics."""
     y, sr, raw_stats = load_and_preprocess(wav_path)
     duration_sec = max(float(raw_stats["duration_sec"]), 1e-3)
 
-    # 1. Full-clip features
-    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=20, fmin=50, fmax=4000)
-    mfcc_delta = librosa.feature.delta(mfcc)
+    freqs, mag, power = _compute_stft(y, sr)
+    mag_sum = np.maximum(np.sum(mag, axis=0), 1e-8)
 
-    contrast = librosa.feature.spectral_contrast(y=y, sr=sr, fmin=50.0, n_bands=6)
-    centroid = librosa.feature.spectral_centroid(y=y, sr=sr)
-    bandwidth = librosa.feature.spectral_bandwidth(y=y, sr=sr)
-    rolloff = librosa.feature.spectral_rolloff(y=y, sr=sr, roll_percent=0.85)
-    zcr = librosa.feature.zero_crossing_rate(y)
-    rms = librosa.feature.rms(y=y)
-    onset_env = librosa.onset.onset_strength(y=y, sr=sr)
+    # 1. Full-clip features
+    mfcc = _compute_mfcc(power, n_mfcc=20)
+    mfcc_delta = _compute_delta(mfcc)
+    contrast = _compute_spectral_contrast(mag, freqs, n_bands=6)
+
+    centroid = (freqs[:, np.newaxis] * mag).sum(axis=0) / mag_sum
+    bandwidth = np.sqrt(np.maximum((((freqs[:, np.newaxis] - centroid) ** 2) * mag).sum(axis=0) / mag_sum, 0.0))
+
+    cum_mag = np.cumsum(mag, axis=0)
+    rolloff_thresh = 0.85 * cum_mag[-1, :]
+    rolloff_idx = np.argmax(cum_mag >= rolloff_thresh[np.newaxis, :], axis=0)
+    rolloff = freqs[rolloff_idx]
+
+    zcr, rms = _frame_zcr_and_rms(y)
+    onset_env = _compute_onset_env(power)
 
     # 2. Settle-phase slice (last 35%)
     settle_start = int(len(y) * 0.65)
@@ -150,18 +282,21 @@ def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, 
     if y_settle.size < min_settle_samples:
         y_settle = np.pad(y_settle, (0, min_settle_samples - y_settle.size), mode="constant")
 
-    settle_mfcc = librosa.feature.mfcc(y=y_settle, sr=sr, n_mfcc=13, fmin=50, fmax=4000)
-    settle_onset = librosa.onset.onset_strength(y=y_settle, sr=sr)
-    settle_centroid = librosa.feature.spectral_centroid(y=y_settle, sr=sr)
-    settle_rms = librosa.feature.rms(y=y_settle)
+    s_freqs, s_mag, s_power = _compute_stft(y_settle, sr)
+    s_mag_sum = np.maximum(np.sum(s_mag, axis=0), 1e-8)
+    settle_mfcc = _compute_mfcc(s_power, n_mfcc=13)
+    settle_onset = _compute_onset_env(s_power)
+    settle_centroid = (s_freqs[:, np.newaxis] * s_mag).sum(axis=0) / s_mag_sum
+    _, settle_rms = _frame_zcr_and_rms(y_settle)
 
-    # 3. Impulse / impact timing features
-    onset_times = librosa.onset.onset_detect(
-        onset_envelope=onset_env, sr=sr, units="time", backtrack=False
-    )
+    # 3. Impulse / impact timing features via scipy peak detection
+    peak_height = float(np.mean(onset_env) + 0.75 * np.std(onset_env))
+    peaks, _ = find_peaks(onset_env, height=max(peak_height, 1e-5), distance=3)
+    hop_sec = HOP_LENGTH / float(sr)
+    onset_times = peaks.astype(np.float32) * hop_sec
     impact_count = int(len(onset_times))
     impact_rate = float(impact_count / max(duration_sec, 0.1))
-    if len(onset_times) >= 2:
+    if impact_count >= 2:
         iois = np.diff(onset_times)
         mean_ioi = float(np.mean(iois))
         std_ioi = float(np.std(iois))
@@ -171,15 +306,14 @@ def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, 
     last_impact_ratio = float(min(1.0, onset_times[-1] / duration_sec)) if impact_count > 0 else 0.0
 
     # 4. Sub-band STFT energy ratios
-    stft_power = np.abs(librosa.stft(y)) ** 2
-    freqs = librosa.fft_frequencies(sr=sr)
-    band_total = float(np.sum(stft_power[(freqs >= 50) & (freqs <= 4000)])) + 1e-8
-    low_band_ratio = float(np.sum(stft_power[(freqs >= 50) & (freqs < 300)]) / band_total)
-    mid_band_ratio = float(np.sum(stft_power[(freqs >= 300) & (freqs < 1200)]) / band_total)
-    high_band_ratio = float(np.sum(stft_power[(freqs >= 1200) & (freqs <= 4000)]) / band_total)
+    band_total = float(np.sum(power[(freqs >= 50) & (freqs <= 4000)])) + 1e-8
+    low_band_ratio = float(np.sum(power[(freqs >= 50) & (freqs < 300)]) / band_total)
+    mid_band_ratio = float(np.sum(power[(freqs >= 300) & (freqs < 1200)]) / band_total)
+    high_band_ratio = float(np.sum(power[(freqs >= 1200) & (freqs <= 4000)]) / band_total)
 
-    full_rms_scalar = float(np.sqrt(np.mean(y ** 2))) + 1e-6
-    settle_rms_scalar = float(np.sqrt(np.mean(y[settle_start:] ** 2))) if len(y) > settle_start else 0.0
+    full_rms_scalar = float(np.sqrt(np.mean(y * y))) + 1e-6
+    raw_tail = y[settle_start:]
+    settle_rms_scalar = float(np.sqrt(np.mean(raw_tail * raw_tail))) if raw_tail.size else 0.0
     settle_energy_ratio = float(settle_rms_scalar / full_rms_scalar)
 
     feats: list[np.ndarray] = [
@@ -247,6 +381,6 @@ def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, 
 
 
 def extract_features(wav_path: Path | str) -> np.ndarray:
-    """Thin wrapper returning only the v2 acoustic feature vector."""
+    """Thin wrapper returning only the v3 acoustic feature vector."""
     vec, _ = extract_features_and_diagnostics(wav_path)
     return vec

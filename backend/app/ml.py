@@ -20,7 +20,7 @@ from sklearn.preprocessing import StandardScaler
 
 from .audio import convert_to_wav_16k, extract_features, extract_features_and_diagnostics
 
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3
 
 MOTION_KEYS = [
     "has_video",
@@ -41,6 +41,9 @@ SAMPLES_DIR = DATA_DIR / "samples"
 META_PATH = DATA_DIR / "metadata.json"
 MODELS_DIR = BASE_DIR / "models"
 MODEL_PATH = MODELS_DIR / "hilo_model.joblib"
+MODEL_META_PATH = MODELS_DIR / "model_status.json"
+
+_MODEL_CACHE: dict[str, Any] = {"mtime": None, "bundle": None}
 
 SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
@@ -210,12 +213,22 @@ def summarize_shake_profile(
 def _make_soft_voting_ensemble() -> VotingClassifier:
     return VotingClassifier(
         estimators=[
-            ("rf", RandomForestClassifier(n_estimators=180, random_state=42, class_weight="balanced")),
-            ("et", ExtraTreesClassifier(n_estimators=180, random_state=42, class_weight="balanced")),
+            ("rf", RandomForestClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)),
+            ("et", ExtraTreesClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)),
             ("lr", LogisticRegression(max_iter=1000, C=0.5, class_weight="balanced", random_state=42)),
         ],
         voting="soft",
     )
+
+
+def _load_model_bundle() -> dict[str, Any]:
+    mtime = MODEL_PATH.stat().st_mtime
+    if _MODEL_CACHE["bundle"] is not None and _MODEL_CACHE["mtime"] == mtime:
+        return _MODEL_CACHE["bundle"]
+    bundle = joblib.load(MODEL_PATH)
+    _MODEL_CACHE["mtime"] = mtime
+    _MODEL_CACHE["bundle"] = bundle
+    return bundle
 
 
 def load_metadata() -> list[dict[str, Any]]:
@@ -345,7 +358,7 @@ def train_models() -> dict[str, Any]:
     if len(set(y_outcome)) >= 2:
         outcome_clf: Any = _make_soft_voting_ensemble()
     else:
-        outcome_clf = RandomForestClassifier(n_estimators=180, random_state=42, class_weight="balanced")
+        outcome_clf = RandomForestClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)
 
     outcome_pipe = Pipeline(
         [
@@ -362,7 +375,7 @@ def train_models() -> dict[str, Any]:
             (
                 "clf",
                 OneVsRestClassifier(
-                    ExtraTreesClassifier(n_estimators=150, random_state=42, class_weight="balanced")
+                    ExtraTreesClassifier(n_estimators=80, random_state=42, class_weight="balanced", n_jobs=1)
                 ),
             ),
         ]
@@ -380,6 +393,18 @@ def train_models() -> dict[str, Any]:
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
     }
     joblib.dump(bundle, MODEL_PATH)
+    _MODEL_CACHE["mtime"] = MODEL_PATH.stat().st_mtime
+    _MODEL_CACHE["bundle"] = bundle
+
+    status_payload = {
+        "ready": True,
+        "feature_version": FEATURE_VERSION,
+        "num_samples": len(X_list),
+        "multimodal_samples": multimodal_count,
+        "hilo_cv_accuracy": round(hilo_cv_acc, 4),
+        "trained_at": bundle["trained_at"],
+    }
+    MODEL_META_PATH.write_text(json.dumps(status_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
         "status": "trained",
@@ -402,16 +427,30 @@ def get_model_status() -> dict[str, Any]:
             "feature_version": None,
             "needs_retrain": False,
         }
-    bundle = joblib.load(MODEL_PATH)
-    version = bundle.get("feature_version")
+    if MODEL_META_PATH.exists():
+        try:
+            meta = json.loads(MODEL_META_PATH.read_text(encoding="utf-8"))
+            version = meta.get("feature_version")
+            return {
+                "ready": True,
+                "num_samples": meta.get("num_samples", 0),
+                "multimodal_samples": meta.get("multimodal_samples", 0),
+                "hilo_cv_accuracy": meta.get("hilo_cv_accuracy"),
+                "trained_at": meta.get("trained_at"),
+                "feature_version": version,
+                "needs_retrain": version != FEATURE_VERSION,
+            }
+        except Exception:
+            pass
+    # Older joblib exists without model_status.json: mark needs_retrain without unpickling on disk
     return {
         "ready": True,
-        "num_samples": bundle.get("num_samples", 0),
-        "multimodal_samples": bundle.get("multimodal_samples", 0),
-        "hilo_cv_accuracy": bundle.get("hilo_cv_accuracy"),
-        "trained_at": bundle.get("trained_at"),
-        "feature_version": version,
-        "needs_retrain": version != FEATURE_VERSION,
+        "num_samples": 0,
+        "multimodal_samples": 0,
+        "hilo_cv_accuracy": None,
+        "trained_at": None,
+        "feature_version": None,
+        "needs_retrain": True,
     }
 
 
@@ -424,7 +463,7 @@ def predict_audio(
     if not MODEL_PATH.exists():
         raise ValueError("ยังไม่มีโมเดล กรุณาเก็บข้อมูลเสียงและกด Train Model ก่อนครับ")
 
-    bundle = joblib.load(MODEL_PATH)
+    bundle = _load_model_bundle()
     if bundle.get("feature_version") != FEATURE_VERSION:
         raise ValueError("อัปเกรดระบบวิเคราะห์แบบใหม่แล้ว กรุณากด Train Model ใหม่อีกครั้งครับ")
 

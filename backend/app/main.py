@@ -10,6 +10,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from .ml import add_sample, delete_sample, get_model_status, load_metadata, predict_audio, train_models
 
@@ -35,8 +36,8 @@ def _parse_optional_json(raw: str) -> Any:
 
 
 @app.get("/api/health")
-def health():
-    return {"status": "ok", "model": get_model_status()}
+async def health():
+    return {"status": "ok"}
 
 
 @app.get("/api/samples")
@@ -83,14 +84,15 @@ async def create_sample(
     prev_obj = _parse_optional_json(prev_dice)
     pred_val = predicted_hilo.strip() or None
     try:
-        record = add_sample(
+        record = await run_in_threadpool(
+            add_sample,
             raw,
-            filename=audio.filename or "sample.wav",
-            dice=[die1, die2, die3],
-            note=note,
-            motion=motion_obj if isinstance(motion_obj, dict) else None,
-            prev_dice=prev_obj if isinstance(prev_obj, list) else None,
-            predicted_hilo=pred_val,
+            audio.filename or "sample.wav",
+            [die1, die2, die3],
+            note,
+            motion_obj if isinstance(motion_obj, dict) else None,
+            prev_obj if isinstance(prev_obj, list) else None,
+            pred_val,
         )
         return record
     except Exception as exc:
@@ -123,11 +125,12 @@ async def run_predict(
     motion_obj = _parse_optional_json(motion)
     prev_obj = _parse_optional_json(prev_dice)
     try:
-        return predict_audio(
+        return await run_in_threadpool(
+            predict_audio,
             raw,
-            filename=audio.filename or "predict.wav",
-            motion=motion_obj if isinstance(motion_obj, dict) else None,
-            prev_dice=prev_obj if isinstance(prev_obj, list) else None,
+            audio.filename or "predict.wav",
+            motion_obj if isinstance(motion_obj, dict) else None,
+            prev_obj if isinstance(prev_obj, list) else None,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

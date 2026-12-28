@@ -39,20 +39,43 @@ interface MotionSample {
   dy: number
 }
 
-/** Encode an AudioBuffer to 16-bit PCM mono WAV Blob so Python soundfile reads it without ffmpeg. */
+const TARGET_WAV_SR = 16000
+
+/** Encode an AudioBuffer to 16kHz 16-bit PCM mono WAV Blob so uploads are ~3x smaller and require no server resampling. */
 function audioBufferToWav(buffer: AudioBuffer): Blob {
   const numChannels = 1
-  const sampleRate = buffer.sampleRate
-  const length = buffer.length
-  const mono = new Float32Array(length)
+  const srcRate = buffer.sampleRate
+  const srcLen = buffer.length
+  const mono = new Float32Array(srcLen)
 
   for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
     const channelData = buffer.getChannelData(ch)
-    for (let i = 0; i < length; i++) {
+    for (let i = 0; i < srcLen; i++) {
       mono[i] += channelData[i] / buffer.numberOfChannels
     }
   }
 
+  let output: Float32Array
+  let sampleRate: number
+  if (srcRate > TARGET_WAV_SR) {
+    sampleRate = TARGET_WAV_SR
+    const ratio = srcRate / TARGET_WAV_SR
+    const outLen = Math.max(1, Math.floor(srcLen / ratio))
+    output = new Float32Array(outLen)
+    for (let i = 0; i < outLen; i++) {
+      const srcPos = i * ratio
+      const idx = Math.floor(srcPos)
+      const frac = srcPos - idx
+      const a = mono[idx]
+      const b = idx + 1 < srcLen ? mono[idx + 1] : a
+      output[i] = a + (b - a) * frac
+    }
+  } else {
+    sampleRate = srcRate
+    output = mono
+  }
+
+  const length = output.length
   const bytesPerSample = 2
   const dataSize = length * numChannels * bytesPerSample
   const arrayBuffer = new ArrayBuffer(44 + dataSize)
@@ -78,7 +101,7 @@ function audioBufferToWav(buffer: AudioBuffer): Blob {
 
   let offset = 44
   for (let i = 0; i < length; i++) {
-    const s = Math.max(-1, Math.min(1, mono[i]))
+    const s = Math.max(-1, Math.min(1, output[i]))
     view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true)
     offset += 2
   }
