@@ -1,6 +1,7 @@
 export interface AuthSession {
   token: string
   username: string
+  is_admin?: boolean
 }
 
 export type DiceType = 'translucent' | 'opaque'
@@ -70,6 +71,9 @@ export interface AudioDiagnostics {
 
 export interface ModelStatus {
   ready: boolean
+  scope?: 'global' | 'personal'
+  source_users?: string[]
+  source_user_count?: number
   num_samples: number
   multimodal_samples: number
   hilo_cv_accuracy: number | null
@@ -83,6 +87,7 @@ export interface ModelStatus {
 
 export interface SampleRecord {
   id: string
+  owner?: string
   dice: [number, number, number]
   sum: number
   outcome: 'low' | 'high' | 'eleven' | 'triple'
@@ -118,6 +123,9 @@ export interface SamplesResponse {
   samples: SampleRecord[]
   model: ModelStatus
   storage?: 'supabase' | 'local'
+  is_admin?: boolean
+  scope?: 'global' | 'personal'
+  total_users?: number
 }
 
 export interface PredictResponse {
@@ -212,9 +220,9 @@ export async function loginUser(username: string, password: string): Promise<Aut
   return handleResponse<AuthSession>(res, true)
 }
 
-export async function fetchMe(): Promise<{ username: string }> {
+export async function fetchMe(): Promise<{ username: string; is_admin?: boolean }> {
   const res = await fetch('/api/auth/me', { headers: authHeaders() })
-  return handleResponse<{ username: string }>(res)
+  return handleResponse<{ username: string; is_admin?: boolean }>(res)
 }
 
 export async function fetchSamples(): Promise<SamplesResponse> {
@@ -275,8 +283,9 @@ export async function uploadSample(
   return handleResponse<SampleRecord>(res)
 }
 
-export async function deleteSample(id: string): Promise<void> {
-  const res = await fetch(`/api/samples/${id}`, {
+export async function deleteSample(id: string, owner?: string): Promise<void> {
+  const qs = owner ? `?owner=${encodeURIComponent(owner)}` : ''
+  const res = await fetch(`/api/samples/${id}${qs}`, {
     method: 'DELETE',
     headers: authHeaders(),
   })
@@ -286,6 +295,9 @@ export async function deleteSample(id: string): Promise<void> {
 export async function trainModel(): Promise<{
   status: string
   feature_version: number
+  scope?: 'global' | 'personal'
+  source_users?: string[]
+  source_user_count?: number
   selected_strategy: string
   baseline_cv_accuracy: number
   modality_weights: ModalityWeights

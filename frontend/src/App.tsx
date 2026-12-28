@@ -9,6 +9,8 @@ import {
   Database,
   Dices,
   LogOut,
+  ScanEye,
+  ShieldCheck,
   Sparkles,
   Trash2,
   User,
@@ -33,6 +35,7 @@ import {
 } from './api/client'
 import { AuthScreen } from './components/AuthScreen'
 import { type CapturedPayload, MultimodalCapture } from './components/MultimodalCapture'
+import { XRayOverlay } from './components/XRayOverlay'
 
 type Tab = 'collect' | 'train' | 'predict'
 
@@ -221,6 +224,7 @@ export default function App() {
   // Predict state
   const [predictPayload, setPredictPayload] = useState<CapturedPayload | null>(null)
   const [autoAnalyze, setAutoAnalyze] = useState(true)
+  const [xrayEnabled, setXrayEnabled] = useState(true)
   const [predicting, setPredicting] = useState(false)
   const [result, setResult] = useState<PredictResponse | null>(null)
   const [revealDice, setRevealDice] = useState<[number, number, number]>([2, 4, 5])
@@ -401,8 +405,12 @@ export default function App() {
     try {
       const res = await trainModel()
       const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy
+      const scopeText =
+        res.scope === 'global'
+          ? ` [Global รวม ${res.source_user_count ?? 1} บัญชี • ${res.num_samples} ตัวอย่าง]`
+          : ''
       setStatusMsg(
-        `เทรน v${res.feature_version} สำเร็จ! เลือก ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)`,
+        `เทรน v${res.feature_version} สำเร็จ!${scopeText} เลือก ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)`,
       )
       await refresh()
     } catch (err) {
@@ -412,10 +420,12 @@ export default function App() {
     }
   }
 
-  const handleDelete = async (id: string) => {
-    await deleteSample(id)
+  const handleDelete = async (id: string, owner?: string) => {
+    await deleteSample(id, owner)
     await refresh()
   }
+
+  const isAdmin = auth?.username === 'admin'
 
   const equipmentBar = (
     <div className="space-y-2.5 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
@@ -585,7 +595,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-bold text-white">Hi-Lo Multimodal ML</h1>
               <span className="rounded-md bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-bold text-indigo-300 border border-indigo-500/30">
-                v4.1
+                v4.2
               </span>
             </div>
             <p className="text-xs text-slate-400">กล้องจับการเขย่า + เสียงแยกช่วงเวลา + บริบทรอบก่อน</p>
@@ -607,6 +617,12 @@ export default function App() {
           <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200">
             <User className="h-3.5 w-3.5 text-emerald-400" />
             <span>@{auth.username}</span>
+            {isAdmin && (
+              <span className="ml-0.5 inline-flex items-center gap-0.5 rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-bold text-cyan-300 border border-cyan-500/40">
+                <ShieldCheck className="h-3 w-3" />
+                ADMIN
+              </span>
+            )}
           </div>
           {data?.storage === 'supabase' && (
             <div
@@ -737,14 +753,37 @@ export default function App() {
             ))}
           </div>
 
+          {isAdmin && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-700/60 bg-cyan-950/40 px-4 py-3 text-xs text-cyan-200">
+              <div className="flex items-center gap-2 font-semibold">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-cyan-300" />
+                <span>
+                  โหมด Admin — รวมข้อมูลจากทุกยูสเซอร์ ({data?.summary.total ?? 0} รายการ จาก{' '}
+                  {data?.total_users ?? 1} บัญชี)
+                </span>
+              </div>
+              {data?.model.scope === 'global' && (
+                <span className="rounded-full bg-cyan-500/20 px-2.5 py-0.5 text-[10px] font-bold text-cyan-200 border border-cyan-400/40">
+                  Global Model ({data.model.source_user_count ?? 1} บัญชี)
+                </span>
+              )}
+            </div>
+          )}
+
           <button
             disabled={training}
             onClick={handleTrain}
-            className="w-full rounded-xl bg-indigo-600 py-3.5 text-sm font-bold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+            className={`w-full rounded-xl py-3.5 text-sm font-bold text-white transition disabled:opacity-50 ${
+              isAdmin ? 'bg-cyan-600 hover:bg-cyan-500' : 'bg-indigo-600 hover:bg-indigo-500'
+            }`}
           >
             {training
-              ? 'กำลังแข่งคัดเลือกโมเดล v4...'
-              : 'เทรนโมเดลใหม่ (Auto-ML คัดตัวที่แม่นที่สุด)'}
+              ? isAdmin
+                ? 'กำลังเทรน Global Master Model จากทุกยูสเซอร์...'
+                : 'กำลังแข่งคัดเลือกโมเดล v4...'
+              : isAdmin
+                ? 'เทรน Global Master Model (รวมข้อมูลทุกยูสเซอร์)'
+                : 'เทรนโมเดลใหม่ (Auto-ML คัดตัวที่แม่นที่สุด)'}
           </button>
 
           {/* Auto-ML Strategy & Modality Weights */}
@@ -870,10 +909,15 @@ export default function App() {
                         ทายพลาด
                       </span>
                     )}
+                    {isAdmin && s.owner && (
+                      <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300 border border-cyan-500/30">
+                        @{s.owner}
+                      </span>
+                    )}
                     {s.note && <span className="text-slate-500">({s.note})</span>}
                   </div>
                   <button
-                    onClick={() => handleDelete(s.id)}
+                    onClick={() => handleDelete(s.id, isAdmin ? s.owner : undefined)}
                     className="shrink-0 text-slate-500 hover:text-rose-400"
                     title="ลบ"
                   >
@@ -892,7 +936,19 @@ export default function App() {
           {equipmentBar}
           {prevRollBar}
 
-          <div className="flex items-center justify-end">
+          <div className="flex flex-wrap items-center justify-end gap-4">
+            {isAdmin && (
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-cyan-300 select-none">
+                <input
+                  type="checkbox"
+                  checked={xrayEnabled}
+                  onChange={(e) => setXrayEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-cyan-600 bg-slate-950 accent-cyan-500"
+                />
+                <ScanEye className="h-3.5 w-3.5" />
+                โหมด X-Ray Overlay (Admin)
+              </label>
+            )}
             <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
               <input
                 type="checkbox"
@@ -920,6 +976,15 @@ export default function App() {
 
           {result && (
             <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/85 p-5">
+              {/* Admin-only Simulated X-Ray Overlay */}
+              {isAdmin && xrayEnabled && (
+                <XRayOverlay
+                  snapshotDataUrl={predictPayload?.snapshotDataUrl ?? null}
+                  result={result}
+                  isGlobalModel={data?.model.scope === 'global'}
+                />
+              )}
+
               {/* Smart Recommendation Banner */}
               {result.recommendation && (
                 <div

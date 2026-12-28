@@ -29,8 +29,22 @@ SECRET_PATH = DATA_DIR / ".auth_secret"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 USERNAME_RE = re.compile(r"^[a-z0-9_-]{3,24}$")
+ADMIN_USERNAME = "admin"
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 PBKDF2_ITERATIONS = 120_000
+
+
+def is_admin_user(username: str) -> bool:
+    return (username or "").strip().lower() == ADMIN_USERNAME
+
+
+def list_all_usernames() -> list[str]:
+    try:
+        sync_download_file(USERS_DB_PATH, "users.json", force=True)
+    except Exception:
+        pass
+    users = _load_users()
+    return sorted(u for u in users.keys() if isinstance(u, str) and USERNAME_RE.fullmatch(u))
 
 
 def _get_secret() -> bytes:
@@ -150,7 +164,7 @@ def register_user(username: str, password: str) -> dict[str, str]:
         "created_at": int(time.time()),
     }
     _save_users(users)
-    return {"username": uname, "token": create_token(uname)}
+    return {"username": uname, "token": create_token(uname), "is_admin": is_admin_user(uname)}
 
 
 def authenticate_user(username: str, password: str) -> dict[str, str]:
@@ -171,4 +185,4 @@ def authenticate_user(username: str, password: str) -> dict[str, str]:
         raise ValueError("ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง") from exc
     if not hmac.compare_digest(expected_hash, given_hash):
         raise ValueError("ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
-    return {"username": uname, "token": create_token(uname)}
+    return {"username": uname, "token": create_token(uname), "is_admin": is_admin_user(uname)}

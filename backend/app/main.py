@@ -13,8 +13,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from .auth import authenticate_user, register_user, verify_token
-from .ml import add_sample, delete_sample, get_model_status, load_metadata, predict_audio, train_models
+from .auth import authenticate_user, is_admin_user, list_all_usernames, register_user, verify_token
+from .ml import (
+    add_sample,
+    delete_sample,
+    get_model_status,
+    load_all_users_metadata,
+    load_metadata,
+    predict_audio,
+    train_models,
+)
 from .storage import is_cloud_enabled
 
 app = FastAPI(title="Hi-Lo Multimodal ML API", version="0.3.0")
@@ -86,12 +94,24 @@ def api_login(body: AuthRequest):
 
 @app.get("/api/auth/me")
 def api_me(user: str = Depends(get_current_user)):
-    return {"username": user}
+    return {"username": user, "is_admin": is_admin_user(user)}
 
 
 @app.get("/api/samples")
 def list_samples(user: str = Depends(get_current_user)):
-    items = load_metadata(user)
+    admin = is_admin_user(user)
+    if admin:
+        all_users = list_all_usernames()
+        if user not in all_users:
+            all_users = sorted({*all_users, user})
+        items = load_all_users_metadata(all_users)
+        scope = "global"
+        total_users = len(all_users)
+    else:
+        items = load_metadata(user)
+        scope = "personal"
+        total_users = 1
+
     multimodal = sum(
         1
         for i in items
@@ -119,6 +139,9 @@ def list_samples(user: str = Depends(get_current_user)):
         "samples": list(reversed(items)),
         "model": get_model_status(user),
         "storage": "supabase" if is_cloud_enabled() else "local",
+        "is_admin": admin,
+        "scope": scope,
+        "total_users": total_users,
     }
 
 
@@ -166,16 +189,29 @@ async def create_sample(
 
 
 @app.delete("/api/samples/{sample_id}")
-def remove_sample(sample_id: str, user: str = Depends(get_current_user)):
-    ok = delete_sample(user, sample_id)
+def remove_sample(
+    sample_id: str,
+    owner: str | None = None,
+    user: str = Depends(get_current_user),
+):
+    target_user = owner if (is_admin_user(user) and owner) else user
+    try:
+        ok = delete_sample(target_user, sample_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=404, detail="Sample not found")
-    return {"deleted": sample_id}
+    return {"deleted": sample_id, "owner": target_user}
 
 
 @app.post("/api/train")
 def trigger_train(user: str = Depends(get_current_user)):
     try:
+        if is_admin_user(user):
+            all_users = list_all_usernames()
+            if user not in all_users:
+                all_users = sorted({*all_users, user})
+            return train_models(user, pool_usernames=all_users)
         return train_models(user)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

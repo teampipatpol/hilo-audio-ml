@@ -5,6 +5,7 @@ import type { MotionTelemetry } from '../api/client'
 export interface CapturedPayload {
   audioBlob: Blob
   motion: MotionTelemetry
+  snapshotDataUrl?: string | null
 }
 
 interface MultimodalCaptureProps {
@@ -220,6 +221,7 @@ export function MultimodalCapture({
   autoStopRef.current = autoStop
   const useRoiRef = useRef(useRoi)
   useRoiRef.current = useRoi
+  const lastSnapshotRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (!procCanvasRef.current) {
@@ -261,6 +263,22 @@ export function MultimodalCapture({
   const stopRecording = () => {
     if (stoppingRef.current) return
     stoppingRef.current = true
+    // Capture local closed-lid snapshot BEFORE stopping camera stream (never uploaded to server)
+    try {
+      const video = videoRef.current
+      if (video && video.readyState >= 2 && hasVideoFrameRef.current) {
+        const snap = document.createElement('canvas')
+        snap.width = HUD_W
+        snap.height = HUD_H
+        const sCtx = snap.getContext('2d')
+        if (sCtx) {
+          sCtx.drawImage(video, 0, 0, HUD_W, HUD_H)
+          lastSnapshotRef.current = snap.toDataURL('image/jpeg', 0.8)
+        }
+      }
+    } catch {
+      lastSnapshotRef.current = null
+    }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop()
     } else {
@@ -274,6 +292,7 @@ export function MultimodalCapture({
     setError(null)
     setNotice(null)
     stoppingRef.current = false
+    lastSnapshotRef.current = null
     prevGrayRef.current = null
     prevCentroidRef.current = null
     motionSamplesRef.current = []
@@ -366,7 +385,11 @@ export function MultimodalCapture({
           if (audioUrl) URL.revokeObjectURL(audioUrl)
           setAudioUrl(URL.createObjectURL(wavBlob))
           setSummaryMotion(motion)
-          onCaptured({ audioBlob: wavBlob, motion })
+          onCaptured({
+            audioBlob: wavBlob,
+            motion,
+            snapshotDataUrl: lastSnapshotRef.current,
+          })
         } catch (err) {
           setError(err instanceof Error ? err.message : 'แปลงไฟล์เสียงเป็น WAV ไม่สำเร็จ')
         } finally {

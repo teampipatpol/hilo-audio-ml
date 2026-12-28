@@ -442,6 +442,33 @@ def load_metadata(user_id: str) -> list[dict[str, Any]]:
     return json.loads(meta_path.read_text(encoding="utf-8"))
 
 
+def load_all_users_metadata(usernames: list[str]) -> list[dict[str, Any]]:
+    """Aggregate metadata across all users from Supabase Storage (Admin-only)."""
+    combined: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for u in usernames:
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        try:
+            meta_path = _user_paths(u)["meta_path"]
+            sync_download_file(meta_path, f"{_remote_prefix(u)}/metadata.json", force=True)
+            if not meta_path.exists():
+                continue
+            rows = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict):
+                    item = dict(row)
+                    item["owner"] = u
+                    combined.append(item)
+        except Exception:
+            continue
+    combined.sort(key=lambda it: str(it.get("created_at", "")))
+    return combined
+
+
 def save_metadata(user_id: str, items: list[dict[str, Any]]) -> None:
     meta_path = _user_paths(user_id)["meta_path"]
     meta_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -519,10 +546,19 @@ def delete_sample(user_id: str, sample_id: str) -> bool:
     return True
 
 
-def train_models(user_id: str) -> dict[str, Any]:
-    """Train multimodal ensemble models isolated for a specific user."""
+def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[str, Any]:
+    """Train multimodal ensemble models.
+
+    When pool_usernames is provided (Admin-only), aggregates samples across all listed users
+    and saves the resulting Global Master Model under user_id.
+    """
     paths = _user_paths(user_id)
-    items = load_metadata(user_id)
+    is_global = bool(pool_usernames)
+    if is_global and pool_usernames is not None:
+        items = load_all_users_metadata(pool_usernames)
+    else:
+        items = [{**it, "owner": user_id} for it in load_metadata(user_id)]
+
     if len(items) < 6:
         raise ValueError("ต้องมีข้อมูลเสียงอย่างน้อย 6 ตัวอย่างก่อนเริ่มเทรนโมเดลครับ")
 
@@ -531,22 +567,31 @@ def train_models(user_id: str) -> dict[str, Any]:
     y_outcome: list[str] = []
     y_faces: list[list[int]] = []
     multimodal_count = 0
+    source_users_set: set[str] = set()
 
     audio_dim = 0
     for it in items:
-        wav_path = paths["samples_dir"] / it["file"]
-        sync_download_file(wav_path, f"{_remote_prefix(user_id)}/samples/{it['file']}")
-        if not wav_path.exists():
-            continue
-        motion = it.get("motion")
-        prev_dice = it.get("prev_dice")
-        d_type, p_type = sanitize_equipment(it.get("dice_type"), it.get("plate_type"))
-        audio_feats = extract_features(
-            wav_path,
-            active_window_ms=_extract_active_window(motion),
-            plate_type=p_type,
-        )
+        owner = str(it.get("owner") or user_id)
+        try:
+            owner_paths = _user_paths(owner)
+            wav_path = owner_paths["samples_dir"] / it["file"]
+            sync_download_file(wav_path, f"{_remote_prefix(owner)}/samples/{it['file']}")
+            if not wav_path.exists():
+                continue
+            motion = it.get("motion")
+            prev_dice = it.get("prev_dice")
+            d_type, p_type = sanitize_equipment(it.get("dice_type"), it.get("plate_type"))
+            audio_feats = extract_features(
+                wav_path,
+                active_window_ms=_extract_active_window(motion),
+                plate_type=p_type,
+            )
+        except Exception:
+            if is_global:
+                continue
+            raise
         audio_dim = int(audio_feats.shape[0])
+        source_users_set.add(owner)
         if isinstance(motion, dict) and float(motion.get("has_video", 0.0)) >= 0.5:
             multimodal_count += 1
         fused = build_feature_vector(
@@ -564,6 +609,9 @@ def train_models(user_id: str) -> dict[str, Any]:
         y_outcome.append(it["outcome"])
         dice_set = set(it["dice"])
         y_faces.append([1 if face in dice_set else 0 for face in range(1, 7)])
+
+    source_users = sorted(source_users_set)
+    scope = "global" if is_global else "personal"
 
     if len(X_list) < 6:
         raise ValueError("ไฟล์เสียงที่ใช้งานได้มีน้อยกว่า 6 ตัวอย่าง")
@@ -713,6 +761,9 @@ def train_models(user_id: str) -> dict[str, Any]:
 
     bundle = {
         "feature_version": FEATURE_VERSION,
+        "scope": scope,
+        "source_users": source_users,
+        "source_user_count": len(source_users),
         "selected_strategy": best_strategy,
         "baseline_cv_accuracy": round(baseline_cv_acc, 4),
         "candidate_scores": {k: round(v, 4) for k, v in candidate_scores.items()},
@@ -736,6 +787,9 @@ def train_models(user_id: str) -> dict[str, Any]:
     status_payload = {
         "ready": True,
         "feature_version": FEATURE_VERSION,
+        "scope": scope,
+        "source_users": source_users,
+        "source_user_count": len(source_users),
         "selected_strategy": best_strategy,
         "baseline_cv_accuracy": round(baseline_cv_acc, 4),
         "modality_weights": modality_weights,
@@ -754,6 +808,9 @@ def train_models(user_id: str) -> dict[str, Any]:
     return {
         "status": "trained",
         "feature_version": FEATURE_VERSION,
+        "scope": scope,
+        "source_users": source_users,
+        "source_user_count": len(source_users),
         "selected_strategy": best_strategy,
         "baseline_cv_accuracy": round(baseline_cv_acc, 4),
         "modality_weights": modality_weights,
@@ -773,6 +830,9 @@ def get_model_status(user_id: str) -> dict[str, Any]:
             version = meta.get("feature_version")
             return {
                 "ready": bool(meta.get("ready", True)),
+                "scope": meta.get("scope", "personal"),
+                "source_users": meta.get("source_users", []),
+                "source_user_count": meta.get("source_user_count", 0),
                 "num_samples": meta.get("num_samples", 0),
                 "multimodal_samples": meta.get("multimodal_samples", 0),
                 "hilo_cv_accuracy": meta.get("hilo_cv_accuracy"),
@@ -788,6 +848,9 @@ def get_model_status(user_id: str) -> dict[str, Any]:
     if not paths["model_path"].exists():
         return {
             "ready": False,
+            "scope": "personal",
+            "source_users": [],
+            "source_user_count": 0,
             "num_samples": 0,
             "multimodal_samples": 0,
             "hilo_cv_accuracy": None,
@@ -800,6 +863,9 @@ def get_model_status(user_id: str) -> dict[str, Any]:
         }
     return {
         "ready": True,
+        "scope": "personal",
+        "source_users": [],
+        "source_user_count": 0,
         "num_samples": 0,
         "multimodal_samples": 0,
         "hilo_cv_accuracy": None,
