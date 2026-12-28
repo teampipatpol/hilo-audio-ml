@@ -1,8 +1,45 @@
+export interface MotionTelemetry {
+  has_video: number
+  shake_count: number
+  shake_duration_ms: number
+  peak_velocity: number
+  mean_velocity: number
+  std_velocity: number
+  vertical_ratio: number
+  horizontal_energy: number
+  settle_deceleration: number
+  final_impact_energy: number
+}
+
+export interface ShakeProfile {
+  has_video: boolean
+  shake_count: number
+  intensity_label: string
+  direction_label: string
+  landing_label: string
+  acoustic_tone: string
+  style_summary: string
+}
+
+export interface AudioDiagnostics {
+  signal_quality: 'good' | 'quiet' | 'too_short'
+  duration_sec: number
+  raw_rms_db: number
+  impact_count: number
+  low_band_ratio: number
+  mid_band_ratio: number
+  high_band_ratio: number
+  settle_energy_ratio: number
+}
+
 export interface ModelStatus {
   ready: boolean
   num_samples: number
+  multimodal_samples: number
   hilo_cv_accuracy: number | null
   trained_at: string | null
+  feature_version: number | null
+  needs_retrain: boolean
 }
 
 export interface SampleRecord {
@@ -12,6 +49,10 @@ export interface SampleRecord {
   outcome: 'low' | 'high' | 'eleven' | 'triple'
   hilo_binary: 'low' | 'high'
   note: string
+  motion?: MotionTelemetry | null
+  prev_dice?: [number, number, number] | null
+  predicted_hilo?: 'low' | 'high' | null
+  prediction_correct?: boolean | null
   file: string
   created_at: string
 }
@@ -19,10 +60,16 @@ export interface SampleRecord {
 export interface SamplesResponse {
   summary: {
     total: number
+    multimodal: number
     low: number
     high: number
     eleven: number
     triple: number
+    live_stats: {
+      total_verified: number
+      hits: number
+      accuracy: number | null
+    }
   }
   samples: SampleRecord[]
   model: ModelStatus
@@ -35,6 +82,10 @@ export interface PredictResponse {
   face_probabilities: Record<string, number>
   top_1_die: { face: number; probability: number }
   top_3_dice: { face: number; probability: number }[]
+  confidence_score: number
+  confidence_level: string
+  shake_profile: ShakeProfile
+  audio_diagnostics: AudioDiagnostics
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
@@ -54,6 +105,11 @@ export async function uploadSample(
   audioBlob: Blob,
   dice: [number, number, number],
   note: string,
+  options?: {
+    motion?: MotionTelemetry | null
+    prevDice?: [number, number, number] | null
+    predictedHilo?: 'low' | 'high' | null
+  },
 ): Promise<SampleRecord> {
   const form = new FormData()
   form.append('audio', audioBlob, 'sample.wav')
@@ -61,6 +117,15 @@ export async function uploadSample(
   form.append('die2', String(dice[1]))
   form.append('die3', String(dice[2]))
   form.append('note', note)
+  if (options?.motion) {
+    form.append('motion', JSON.stringify(options.motion))
+  }
+  if (options?.prevDice) {
+    form.append('prev_dice', JSON.stringify(options.prevDice))
+  }
+  if (options?.predictedHilo) {
+    form.append('predicted_hilo', options.predictedHilo)
+  }
   const res = await fetch('/api/samples', { method: 'POST', body: form })
   return handleResponse<SampleRecord>(res)
 }
@@ -72,7 +137,9 @@ export async function deleteSample(id: string): Promise<void> {
 
 export async function trainModel(): Promise<{
   status: string
+  feature_version: number
   num_samples: number
+  multimodal_samples: number
   hilo_cv_accuracy: number
   trained_at: string
 }> {
@@ -80,9 +147,21 @@ export async function trainModel(): Promise<{
   return handleResponse(res)
 }
 
-export async function predictAudio(audioBlob: Blob): Promise<PredictResponse> {
+export async function predictAudio(
+  audioBlob: Blob,
+  options?: {
+    motion?: MotionTelemetry | null
+    prevDice?: [number, number, number] | null
+  },
+): Promise<PredictResponse> {
   const form = new FormData()
   form.append('audio', audioBlob, 'predict.wav')
+  if (options?.motion) {
+    form.append('motion', JSON.stringify(options.motion))
+  }
+  if (options?.prevDice) {
+    form.append('prev_dice', JSON.stringify(options.prevDice))
+  }
   const res = await fetch('/api/predict', { method: 'POST', body: form })
   return handleResponse<PredictResponse>(res)
 }

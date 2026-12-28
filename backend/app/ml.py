@@ -1,4 +1,4 @@
-"""Dataset storage, Hi-Lo outcome derivation, and Multi-Output ML Trainer/Predictor."""
+"""Dataset storage, Hi-Lo outcome derivation, and Multimodal ML Trainer/Predictor (v2)."""
 
 from __future__ import annotations
 
@@ -10,14 +10,30 @@ from typing import Any
 
 import joblib
 import numpy as np
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier, VotingClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score
 from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.multiclass import OneVsRestClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .audio import convert_to_wav_16k, extract_features
+from .audio import convert_to_wav_16k, extract_features, extract_features_and_diagnostics
+
+FEATURE_VERSION = 2
+
+MOTION_KEYS = [
+    "has_video",
+    "shake_count",
+    "shake_duration_ms",
+    "peak_velocity",
+    "mean_velocity",
+    "std_velocity",
+    "vertical_ratio",
+    "horizontal_energy",
+    "settle_deceleration",
+    "final_impact_energy",
+]
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -31,13 +47,7 @@ MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def derive_outcome(dice: list[int]) -> str:
-    """Derive Hi-Lo category from 3 dice values (1..6).
-
-    - triple: all 3 dice equal (ตอง)
-    - eleven: sum == 11 (11 ไฮโล)
-    - low: sum 4..10 (ต่ำ)
-    - high: sum 12..17 (สูง)
-    """
+    """Derive Hi-Lo category from 3 dice values (1..6)."""
     if len(dice) != 3 or any(d < 1 or d > 6 for d in dice):
         raise ValueError("dice must be 3 integers between 1 and 6")
     if dice[0] == dice[1] == dice[2]:
@@ -53,6 +63,161 @@ def derive_hilo_binary(dice: list[int]) -> str:
     return "low" if sum(dice) <= 10 else "high"
 
 
+def sanitize_motion(motion: dict[str, Any] | None) -> dict[str, float] | None:
+    """Return clean float dict with MOTION_KEYS or None."""
+    if not motion or not isinstance(motion, dict):
+        return None
+    cleaned: dict[str, float] = {}
+    for k in MOTION_KEYS:
+        try:
+            val = float(motion.get(k, 0.0))
+        except (TypeError, ValueError):
+            val = 0.0
+        cleaned[k] = round(0.0 if not np.isfinite(val) else val, 4)
+    return cleaned
+
+
+def sanitize_prev_dice(prev_dice: list[int] | None) -> list[int] | None:
+    """Validate optional previous roll dice list."""
+    if not prev_dice or not isinstance(prev_dice, list) or len(prev_dice) != 3:
+        return None
+    try:
+        vals = [int(d) for d in prev_dice]
+    except (TypeError, ValueError):
+        return None
+    if any(d < 1 or d > 6 for d in vals):
+        return None
+    return sorted(vals)
+
+
+def motion_to_vector(motion: dict[str, Any] | None) -> np.ndarray:
+    """Convert motion telemetry dict to a 10-dim float32 vector."""
+    if not motion or not isinstance(motion, dict):
+        return np.zeros(len(MOTION_KEYS), dtype=np.float32)
+    vals: list[float] = []
+    for k in MOTION_KEYS:
+        try:
+            v = float(motion.get(k, 0.0))
+        except (TypeError, ValueError):
+            v = 0.0
+        vals.append(v if np.isfinite(v) else 0.0)
+    return np.array(vals, dtype=np.float32)
+
+
+def prev_dice_to_vector(prev_dice: list[int] | None) -> np.ndarray:
+    """Convert previous 3 dice values to a 9-dim float32 vector."""
+    clean = sanitize_prev_dice(prev_dice)
+    if clean is None:
+        return np.zeros(9, dtype=np.float32)
+    total = sum(clean)
+    counts = [clean.count(face) / 3.0 for face in range(1, 7)]
+    return np.array([1.0, total / 18.0, 1.0 if total >= 11 else 0.0, *counts], dtype=np.float32)
+
+
+def build_feature_vector(
+    audio_vec: np.ndarray,
+    motion: dict[str, Any] | None,
+    prev_dice: list[int] | None,
+) -> np.ndarray:
+    """Fuse audio, camera shake motion, and previous-roll context into one feature vector."""
+    vec = np.concatenate(
+        [
+            audio_vec.astype(np.float32),
+            motion_to_vector(motion),
+            prev_dice_to_vector(prev_dice),
+        ]
+    ).astype(np.float32)
+    return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def summarize_shake_profile(
+    motion: dict[str, Any] | None,
+    audio_diag: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a human-readable Thai physics breakdown of the shake & acoustics."""
+    clean = sanitize_motion(motion)
+    has_video = bool(clean and clean.get("has_video", 0.0) >= 0.5)
+
+    low_ratio = float(audio_diag.get("low_band_ratio", 0.0))
+    high_ratio = float(audio_diag.get("high_band_ratio", 0.0))
+    if low_ratio >= 0.5:
+        acoustic_tone = "เสียงทึบมาก (ดินน้ำมันชัดเจน)"
+    elif high_ratio >= 0.3:
+        acoustic_tone = "เสียงกระทบลูกเต๋าชัด"
+    else:
+        acoustic_tone = "เสียงกลางผสม"
+
+    if not has_video or clean is None:
+        return {
+            "has_video": False,
+            "shake_count": 0,
+            "intensity_label": "ไม่ระบุ (โหมดเสียง)",
+            "direction_label": "ไม่ระบุ (ไม่มีข้อมูลกล้อง)",
+            "landing_label": "ไม่ระบุ",
+            "acoustic_tone": acoustic_tone,
+            "style_summary": (
+                f"วิเคราะห์จากเสียงอย่างเดียว • {acoustic_tone} "
+                f"(จับเสียงกระทบได้ {audio_diag.get('impact_count', 0)} จังหวะ)"
+            ),
+        }
+
+    shake_count = int(round(clean.get("shake_count", 0.0)))
+    peak_vel = clean.get("peak_velocity", 0.0)
+    vert_ratio = clean.get("vertical_ratio", 0.5)
+    final_impact = clean.get("final_impact_energy", 0.0)
+
+    if peak_vel >= 65:
+        intensity_label = "แรง"
+    elif peak_vel >= 32:
+        intensity_label = "ปานกลาง"
+    else:
+        intensity_label = "เบา"
+
+    if vert_ratio >= 0.6:
+        direction_label = "เขย่าขึ้น-ลง (พลิกลูก)"
+    elif vert_ratio <= 0.4:
+        direction_label = "ส่ายข้าง (เลื่อน/กลิ้ง)"
+    else:
+        direction_label = "ผสม (ขึ้น-ลง + ส่าย)"
+
+    landing_label = "วางกระแทก" if final_impact >= 35 else "วางนุ่ม"
+
+    if intensity_label == "เบา" and shake_count <= 2:
+        hint = "เขย่าเบาและน้อยครั้ง มีแนวโน้มลูกอาจไม่พลิกจากรอบก่อนมาก"
+    elif direction_label.startswith("เขย่าขึ้น-ลง"):
+        hint = "แรงส่งแนวตั้งสูง ทำให้ลูกมีโอกาสพลิกหน้ามาก"
+    elif direction_label.startswith("ส่ายข้าง"):
+        hint = "เน้นส่ายข้าง ลูกมีโอกาสกลิ้งหรือไถลมากกว่าพลิกแรง"
+    else:
+        hint = "จังหวะเขย่าผสมทั้งแนวตั้งและแนวนอน"
+
+    style_summary = (
+        f"เขย่า {shake_count} ครั้ง ({intensity_label}) • {direction_label} • "
+        f"{landing_label} — {hint}"
+    )
+
+    return {
+        "has_video": True,
+        "shake_count": shake_count,
+        "intensity_label": intensity_label,
+        "direction_label": direction_label,
+        "landing_label": landing_label,
+        "acoustic_tone": acoustic_tone,
+        "style_summary": style_summary,
+    }
+
+
+def _make_soft_voting_ensemble() -> VotingClassifier:
+    return VotingClassifier(
+        estimators=[
+            ("rf", RandomForestClassifier(n_estimators=180, random_state=42, class_weight="balanced")),
+            ("et", ExtraTreesClassifier(n_estimators=180, random_state=42, class_weight="balanced")),
+            ("lr", LogisticRegression(max_iter=1000, C=0.5, class_weight="balanced", random_state=42)),
+        ],
+        voting="soft",
+    )
+
+
 def load_metadata() -> list[dict[str, Any]]:
     if not META_PATH.exists():
         return []
@@ -63,7 +228,15 @@ def save_metadata(items: list[dict[str, Any]]) -> None:
     META_PATH.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def add_sample(raw_bytes: bytes, filename: str, dice: list[int], note: str = "") -> dict[str, Any]:
+def add_sample(
+    raw_bytes: bytes,
+    filename: str,
+    dice: list[int],
+    note: str = "",
+    motion: dict[str, Any] | None = None,
+    prev_dice: list[int] | None = None,
+    predicted_hilo: str | None = None,
+) -> dict[str, Any]:
     outcome = derive_outcome(dice)
     hilo_binary = derive_hilo_binary(dice)
     wav_bytes = convert_to_wav_16k(raw_bytes, filename=filename)
@@ -72,6 +245,11 @@ def add_sample(raw_bytes: bytes, filename: str, dice: list[int], note: str = "")
     wav_file = SAMPLES_DIR / f"{sample_id}.wav"
     wav_file.write_bytes(wav_bytes)
 
+    clean_motion = sanitize_motion(motion)
+    clean_prev = sanitize_prev_dice(prev_dice)
+    pred = predicted_hilo if predicted_hilo in ("low", "high") else None
+    prediction_correct = (pred == hilo_binary) if pred is not None else None
+
     record = {
         "id": sample_id,
         "dice": sorted(dice),
@@ -79,6 +257,10 @@ def add_sample(raw_bytes: bytes, filename: str, dice: list[int], note: str = "")
         "outcome": outcome,
         "hilo_binary": hilo_binary,
         "note": note,
+        "motion": clean_motion,
+        "prev_dice": clean_prev,
+        "predicted_hilo": pred,
+        "prediction_correct": prediction_correct,
         "file": str(wav_file.name),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -101,10 +283,10 @@ def delete_sample(sample_id: str) -> bool:
 
 
 def train_models() -> dict[str, Any]:
-    """Train both:
-    1) High/Low binary classifier (low vs high)
-    2) Outcome classifier (low / high / eleven / triple - whatever exists in data)
-    3) Per-face multi-label classifier (probability of each face 1..6 appearing in the 3 dice)
+    """Train multimodal v2 ensemble models:
+    1) High/Low binary soft-voting ensemble (RF + ExtraTrees + LogisticRegression)
+    2) Detailed outcome classifier (low / high / eleven / triple)
+    3) Per-face (1..6) multi-label ExtraTrees classifier
     """
     items = load_metadata()
     if len(items) < 6:
@@ -114,13 +296,19 @@ def train_models() -> dict[str, Any]:
     y_hilo: list[str] = []
     y_outcome: list[str] = []
     y_faces: list[list[int]] = []
+    multimodal_count = 0
 
     for it in items:
         wav_path = SAMPLES_DIR / it["file"]
         if not wav_path.exists():
             continue
-        feats = extract_features(wav_path)
-        X_list.append(feats)
+        audio_feats = extract_features(wav_path)
+        motion = it.get("motion")
+        prev_dice = it.get("prev_dice")
+        if isinstance(motion, dict) and float(motion.get("has_video", 0.0)) >= 0.5:
+            multimodal_count += 1
+        fused = build_feature_vector(audio_feats, motion, prev_dice)
+        X_list.append(fused)
         y_hilo.append(it["hilo_binary"])
         y_outcome.append(it["outcome"])
         dice_set = set(it["dice"])
@@ -135,16 +323,15 @@ def train_models() -> dict[str, Any]:
     if len(set(y_hilo)) < 2:
         raise ValueError("ต้องมีข้อมูลทั้งฝั่ง 'ต่ำ' และ 'สูง' อย่างน้อยอย่างละ 1 ตัวอย่างครับ")
 
-    # 1. Binary High/Low model
+    # 1. Binary High/Low soft-voting ensemble
     hilo_pipe = Pipeline(
         [
             ("scaler", StandardScaler()),
-            ("clf", RandomForestClassifier(n_estimators=200, random_state=42, class_weight="balanced")),
+            ("clf", _make_soft_voting_ensemble()),
         ]
     )
     hilo_pipe.fit(X, y_hilo)
 
-    # Cross-validation score if enough samples per class
     min_class_count = min(y_hilo.count("low"), y_hilo.count("high"))
     if min_class_count >= 3:
         n_splits = min(5, min_class_count)
@@ -155,10 +342,15 @@ def train_models() -> dict[str, Any]:
         hilo_cv_acc = float(accuracy_score(y_hilo, hilo_pipe.predict(X)))
 
     # 2. Detailed Outcome model (low / high / eleven / triple)
+    if len(set(y_outcome)) >= 2:
+        outcome_clf: Any = _make_soft_voting_ensemble()
+    else:
+        outcome_clf = RandomForestClassifier(n_estimators=180, random_state=42, class_weight="balanced")
+
     outcome_pipe = Pipeline(
         [
             ("scaler", StandardScaler()),
-            ("clf", RandomForestClassifier(n_estimators=200, random_state=42, class_weight="balanced")),
+            ("clf", outcome_clf),
         ]
     )
     outcome_pipe.fit(X, y_outcome)
@@ -170,7 +362,7 @@ def train_models() -> dict[str, Any]:
             (
                 "clf",
                 OneVsRestClassifier(
-                    RandomForestClassifier(n_estimators=150, random_state=42, class_weight="balanced")
+                    ExtraTreesClassifier(n_estimators=150, random_state=42, class_weight="balanced")
                 ),
             ),
         ]
@@ -178,18 +370,22 @@ def train_models() -> dict[str, Any]:
     face_pipe.fit(X, Y_faces)
 
     bundle = {
+        "feature_version": FEATURE_VERSION,
         "hilo_model": hilo_pipe,
         "outcome_model": outcome_pipe,
         "face_model": face_pipe,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "num_samples": len(X_list),
+        "multimodal_samples": multimodal_count,
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
     }
     joblib.dump(bundle, MODEL_PATH)
 
     return {
         "status": "trained",
+        "feature_version": FEATURE_VERSION,
         "num_samples": len(X_list),
+        "multimodal_samples": multimodal_count,
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
         "trained_at": bundle["trained_at"],
     }
@@ -197,30 +393,52 @@ def train_models() -> dict[str, Any]:
 
 def get_model_status() -> dict[str, Any]:
     if not MODEL_PATH.exists():
-        return {"ready": False, "num_samples": 0, "hilo_cv_accuracy": None, "trained_at": None}
+        return {
+            "ready": False,
+            "num_samples": 0,
+            "multimodal_samples": 0,
+            "hilo_cv_accuracy": None,
+            "trained_at": None,
+            "feature_version": None,
+            "needs_retrain": False,
+        }
     bundle = joblib.load(MODEL_PATH)
+    version = bundle.get("feature_version")
     return {
         "ready": True,
         "num_samples": bundle.get("num_samples", 0),
+        "multimodal_samples": bundle.get("multimodal_samples", 0),
         "hilo_cv_accuracy": bundle.get("hilo_cv_accuracy"),
         "trained_at": bundle.get("trained_at"),
+        "feature_version": version,
+        "needs_retrain": version != FEATURE_VERSION,
     }
 
 
-def predict_audio(raw_bytes: bytes, filename: str = "predict.webm") -> dict[str, Any]:
+def predict_audio(
+    raw_bytes: bytes,
+    filename: str = "predict.wav",
+    motion: dict[str, Any] | None = None,
+    prev_dice: list[int] | None = None,
+) -> dict[str, Any]:
     if not MODEL_PATH.exists():
         raise ValueError("ยังไม่มีโมเดล กรุณาเก็บข้อมูลเสียงและกด Train Model ก่อนครับ")
+
+    bundle = joblib.load(MODEL_PATH)
+    if bundle.get("feature_version") != FEATURE_VERSION:
+        raise ValueError("อัปเกรดระบบวิเคราะห์แบบใหม่แล้ว กรุณากด Train Model ใหม่อีกครั้งครับ")
 
     wav_bytes = convert_to_wav_16k(raw_bytes, filename=filename)
     tmp_path = MODELS_DIR / f"_tmp_{uuid.uuid4().hex[:8]}.wav"
     try:
         tmp_path.write_bytes(wav_bytes)
-        feats = extract_features(tmp_path).reshape(1, -1)
+        audio_feats, audio_diag = extract_features_and_diagnostics(tmp_path)
     finally:
         if tmp_path.exists():
             tmp_path.unlink()
 
-    bundle = joblib.load(MODEL_PATH)
+    feats = build_feature_vector(audio_feats, motion, prev_dice).reshape(1, -1)
+
     hilo_model: Pipeline = bundle["hilo_model"]
     outcome_model: Pipeline = bundle["outcome_model"]
     face_model: Pipeline = bundle["face_model"]
@@ -231,6 +449,16 @@ def predict_audio(raw_bytes: bytes, filename: str = "predict.webm") -> dict[str,
     hilo_probs = {cls: round(float(p), 4) for cls, p in zip(hilo_classes, hilo_probs_raw)}
     hilo_pred = max(hilo_probs, key=hilo_probs.get)
 
+    p_high = hilo_probs.get("high", 0.0)
+    p_low = hilo_probs.get("low", 0.0)
+    confidence_score = round(abs(p_high - p_low) * 100.0, 1)
+    if confidence_score >= 35.0:
+        confidence_level = "สูง"
+    elif confidence_score >= 15.0:
+        confidence_level = "ปานกลาง"
+    else:
+        confidence_level = "ต่ำ (สูสี)"
+
     # Detailed outcome probabilities
     out_classes = list(outcome_model.classes_)
     out_probs_raw = outcome_model.predict_proba(feats)[0]
@@ -240,12 +468,13 @@ def predict_audio(raw_bytes: bytes, filename: str = "predict.webm") -> dict[str,
     face_probs_raw = face_model.predict_proba(feats)[0]
     face_probs = {str(face): round(float(p), 4) for face, p in zip(range(1, 7), face_probs_raw)}
 
-    # Rank faces by probability
     ranked_faces = sorted(
         [{"face": int(k), "probability": v} for k, v in face_probs.items()],
         key=lambda x: x["probability"],
         reverse=True,
     )
+
+    shake_profile = summarize_shake_profile(motion, audio_diag)
 
     return {
         "hilo_prediction": hilo_pred,
@@ -254,4 +483,8 @@ def predict_audio(raw_bytes: bytes, filename: str = "predict.webm") -> dict[str,
         "face_probabilities": face_probs,
         "top_1_die": ranked_faces[0],
         "top_3_dice": ranked_faces[:3],
+        "confidence_score": confidence_score,
+        "confidence_level": confidence_level,
+        "shake_profile": shake_profile,
+        "audio_diagnostics": audio_diag,
     }

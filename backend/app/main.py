@@ -1,8 +1,10 @@
-"""FastAPI server for Hi-Lo Audio ML."""
+"""FastAPI server for Multimodal Hi-Lo Analyzer (v2)."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .ml import add_sample, delete_sample, get_model_status, load_metadata, predict_audio, train_models
 
-app = FastAPI(title="Hi-Lo Audio ML API", version="0.1.0")
+app = FastAPI(title="Hi-Lo Multimodal ML API", version="0.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,6 +24,16 @@ app.add_middleware(
 )
 
 
+def _parse_optional_json(raw: str) -> Any:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok", "model": get_model_status()}
@@ -30,12 +42,27 @@ def health():
 @app.get("/api/samples")
 def list_samples():
     items = load_metadata()
+    multimodal = sum(
+        1
+        for i in items
+        if isinstance(i.get("motion"), dict) and float(i["motion"].get("has_video", 0.0)) >= 0.5
+    )
+    verified = [i for i in items if i.get("prediction_correct") is not None]
+    hits = sum(1 for i in verified if i.get("prediction_correct") is True)
+    live_accuracy = round(hits / len(verified), 4) if verified else None
+
     summary = {
         "total": len(items),
+        "multimodal": multimodal,
         "low": sum(1 for i in items if i["hilo_binary"] == "low"),
         "high": sum(1 for i in items if i["hilo_binary"] == "high"),
         "eleven": sum(1 for i in items if i["outcome"] == "eleven"),
         "triple": sum(1 for i in items if i["outcome"] == "triple"),
+        "live_stats": {
+            "total_verified": len(verified),
+            "hits": hits,
+            "accuracy": live_accuracy,
+        },
     }
     return {"summary": summary, "samples": list(reversed(items)), "model": get_model_status()}
 
@@ -47,10 +74,24 @@ async def create_sample(
     die2: int = Form(...),
     die3: int = Form(...),
     note: str = Form(""),
+    motion: str = Form(""),
+    prev_dice: str = Form(""),
+    predicted_hilo: str = Form(""),
 ):
     raw = await audio.read()
+    motion_obj = _parse_optional_json(motion)
+    prev_obj = _parse_optional_json(prev_dice)
+    pred_val = predicted_hilo.strip() or None
     try:
-        record = add_sample(raw, filename=audio.filename or "sample.webm", dice=[die1, die2, die3], note=note)
+        record = add_sample(
+            raw,
+            filename=audio.filename or "sample.wav",
+            dice=[die1, die2, die3],
+            note=note,
+            motion=motion_obj if isinstance(motion_obj, dict) else None,
+            prev_dice=prev_obj if isinstance(prev_obj, list) else None,
+            predicted_hilo=pred_val,
+        )
         return record
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -73,10 +114,21 @@ def trigger_train():
 
 
 @app.post("/api/predict")
-async def run_predict(audio: UploadFile = File(...)):
+async def run_predict(
+    audio: UploadFile = File(...),
+    motion: str = Form(""),
+    prev_dice: str = Form(""),
+):
     raw = await audio.read()
+    motion_obj = _parse_optional_json(motion)
+    prev_obj = _parse_optional_json(prev_dice)
     try:
-        return predict_audio(raw, filename=audio.filename or "predict.webm")
+        return predict_audio(
+            raw,
+            filename=audio.filename or "predict.wav",
+            motion=motion_obj if isinstance(motion_obj, dict) else None,
+            prev_dice=prev_obj if isinstance(prev_obj, list) else None,
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
