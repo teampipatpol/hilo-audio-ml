@@ -71,6 +71,7 @@ export interface AudioDiagnostics {
 
 export interface ModelStatus {
   ready: boolean
+  brain_stage?: string | null
   scope?: 'global' | 'personal'
   source_users?: string[]
   source_user_count?: number
@@ -78,6 +79,10 @@ export interface ModelStatus {
   multimodal_samples: number
   hilo_cv_accuracy: number | null
   baseline_cv_accuracy?: number | null
+  candidate_scores?: Record<string, number> | null
+  use_augmentation?: boolean | null
+  use_recency?: boolean | null
+  augmented_train_samples?: number | null
   selected_strategy?: string | null
   modality_weights?: ModalityWeights | null
   trained_at: string | null
@@ -292,14 +297,22 @@ export async function deleteSample(id: string, owner?: string): Promise<void> {
   await handleResponse(res)
 }
 
-export async function trainModel(): Promise<{
+export async function trainModel(options?: {
+  useAugmentation?: boolean
+  useRecency?: boolean
+}): Promise<{
   status: string
   feature_version: number
+  brain_stage?: string
   scope?: 'global' | 'personal'
   source_users?: string[]
   source_user_count?: number
   selected_strategy: string
   baseline_cv_accuracy: number
+  candidate_scores?: Record<string, number>
+  use_augmentation?: boolean
+  use_recency?: boolean
+  augmented_train_samples?: number
   modality_weights: ModalityWeights
   num_samples: number
   multimodal_samples: number
@@ -308,7 +321,11 @@ export async function trainModel(): Promise<{
 }> {
   const res = await fetch('/api/train', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      use_augmentation: options?.useAugmentation ?? true,
+      use_recency: options?.useRecency ?? true,
+    }),
   })
   return handleResponse(res)
 }

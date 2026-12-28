@@ -41,6 +41,11 @@ class AuthRequest(BaseModel):
     password: str
 
 
+class TrainRequest(BaseModel):
+    use_augmentation: bool = True
+    use_recency: bool = True
+
+
 def get_current_user(authorization: str | None = Header(default=None)) -> str:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="กรุณาเข้าสู่ระบบก่อนใช้งาน")
@@ -205,14 +210,24 @@ def remove_sample(
 
 
 @app.post("/api/train")
-def trigger_train(user: str = Depends(get_current_user)):
+def trigger_train(
+    body: TrainRequest | None = None,
+    user: str = Depends(get_current_user),
+):
+    use_aug = True if body is None else body.use_augmentation
+    use_rec = True if body is None else body.use_recency
     try:
         if is_admin_user(user):
             all_users = list_all_usernames()
             if user not in all_users:
                 all_users = sorted({*all_users, user})
-            return train_models(user, pool_usernames=all_users)
-        return train_models(user)
+            return train_models(
+                user,
+                pool_usernames=all_users,
+                use_augmentation=use_aug,
+                use_recency=use_rec,
+            )
+        return train_models(user, use_augmentation=use_aug, use_recency=use_rec)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

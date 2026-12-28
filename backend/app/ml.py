@@ -6,6 +6,7 @@ import json
 import math
 import re
 import uuid
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,16 +14,27 @@ from typing import Any
 import joblib
 import numpy as np
 from sklearn.decomposition import PCA
-from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier, VotingClassifier
+from sklearn.ensemble import (
+    ExtraTreesClassifier,
+    HistGradientBoostingClassifier,
+    RandomForestClassifier,
+    VotingClassifier,
+)
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import StratifiedKFold
 from sklearn.multiclass import OneVsRestClassifier
+from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .audio import convert_to_wav_16k, extract_features, extract_features_and_diagnostics
+from .audio import (
+    convert_to_wav_16k,
+    extract_features_and_diagnostics,
+    extract_features_with_augmentations,
+)
 from .storage import delete_object, sync_download_file, sync_upload_file
 
 FEATURE_VERSION = 5
@@ -398,15 +410,22 @@ def summarize_shake_profile(
     }
 
 
-def _make_soft_voting_ensemble() -> VotingClassifier:
+def _make_soft_voting_ensemble(lr_c: float = 0.5) -> VotingClassifier:
     return VotingClassifier(
         estimators=[
-            ("rf", RandomForestClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)),
-            ("et", ExtraTreesClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)),
-            ("lr", LogisticRegression(max_iter=1000, C=0.5, class_weight="balanced", random_state=42)),
+            ("rf", RandomForestClassifier(n_estimators=90, random_state=42, class_weight="balanced", n_jobs=1)),
+            ("et", ExtraTreesClassifier(n_estimators=90, random_state=42, class_weight="balanced", n_jobs=1)),
+            ("lr", LogisticRegression(max_iter=1000, C=lr_c, class_weight="balanced", random_state=42)),
         ],
         voting="soft",
     )
+
+
+def _compute_recency_weights(n: int, enabled: bool) -> np.ndarray:
+    """Exponential recency weights from 0.45 (oldest) to 1.0 (newest)."""
+    if not enabled or n <= 1:
+        return np.ones(n, dtype=np.float32)
+    return np.exp(np.linspace(math.log(0.45), 0.0, n)).astype(np.float32)
 
 
 def _set_cached_model(user_id: str, mtime: float, bundle: dict[str, Any]) -> None:
@@ -546,11 +565,20 @@ def delete_sample(user_id: str, sample_id: str) -> bool:
     return True
 
 
-def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[str, Any]:
-    """Train multimodal ensemble models.
+def train_models(
+    user_id: str,
+    pool_usernames: list[str] | None = None,
+    use_augmentation: bool = True,
+    use_recency: bool = True,
+) -> dict[str, Any]:
+    """Train Stage-2 Brain (v5) multimodal models with leak-free augmentation & recency weighting.
 
-    When pool_usernames is provided (Admin-only), aggregates samples across all listed users
-    and saves the resulting Global Master Model under user_id.
+    Auto-ML Leaderboard competes:
+    - full_ensemble (v3 baseline, un-augmented)
+    - selected_ensemble (v4)
+    - hgb_ensemble (v5: HistGradientBoosting + ExtraTrees + LogisticRegression)
+    - mlp_neural (v5: 2-layer Neural Network MLP)
+    - compact_pca (v4)
     """
     paths = _user_paths(user_id)
     is_global = bool(pool_usernames)
@@ -559,10 +587,15 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
     else:
         items = [{**it, "owner": user_id} for it in load_metadata(user_id)]
 
+    items.sort(key=lambda it: str(it.get("created_at", "")))
+
     if len(items) < 6:
         raise ValueError("ต้องมีข้อมูลเสียงอย่างน้อย 6 ตัวอย่างก่อนเริ่มเทรนโมเดลครับ")
 
+    n_aug = 0 if not use_augmentation else (1 if len(items) > 150 else 2)
+
     X_list: list[np.ndarray] = []
+    X_aug_groups: list[list[np.ndarray]] = []
     y_hilo: list[str] = []
     y_outcome: list[str] = []
     y_faces: list[list[int]] = []
@@ -570,7 +603,7 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
     source_users_set: set[str] = set()
 
     audio_dim = 0
-    for it in items:
+    for idx, it in enumerate(items):
         owner = str(it.get("owner") or user_id)
         try:
             owner_paths = _user_paths(owner)
@@ -581,30 +614,31 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
             motion = it.get("motion")
             prev_dice = it.get("prev_dice")
             d_type, p_type = sanitize_equipment(it.get("dice_type"), it.get("plate_type"))
-            audio_feats = extract_features(
+            base_audio, aug_audios = extract_features_with_augmentations(
                 wav_path,
                 active_window_ms=_extract_active_window(motion),
                 plate_type=p_type,
+                n_aug=n_aug,
+                seed=42 + idx,
             )
         except Exception:
             if is_global:
                 continue
             raise
-        audio_dim = int(audio_feats.shape[0])
+        audio_dim = int(base_audio.shape[0])
         source_users_set.add(owner)
         if isinstance(motion, dict) and float(motion.get("has_video", 0.0)) >= 0.5:
             multimodal_count += 1
-        fused = build_feature_vector(
-            audio_feats,
-            motion,
-            prev_dice,
-            d_type,
-            p_type,
-            it.get("setup_mode"),
-            it.get("top_face"),
-            it.get("front_face"),
-        )
-        X_list.append(fused)
+        s_mode = it.get("setup_mode")
+        s_top = it.get("top_face")
+        s_front = it.get("front_face")
+        fused_base = build_feature_vector(base_audio, motion, prev_dice, d_type, p_type, s_mode, s_top, s_front)
+        fused_augs = [
+            build_feature_vector(aug_audio, motion, prev_dice, d_type, p_type, s_mode, s_top, s_front)
+            for aug_audio in aug_audios
+        ]
+        X_list.append(fused_base)
+        X_aug_groups.append(fused_augs)
         y_hilo.append(it["hilo_binary"])
         y_outcome.append(it["outcome"])
         dice_set = set(it["dice"])
@@ -617,29 +651,15 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
         raise ValueError("ไฟล์เสียงที่ใช้งานได้มีน้อยกว่า 6 ตัวอย่าง")
 
     X = np.vstack(X_list)
+    y_arr = np.array(y_hilo)
     Y_faces = np.array(y_faces, dtype=np.int32)
 
     if len(set(y_hilo)) < 2:
         raise ValueError("ต้องมีข้อมูลทั้งฝั่ง 'ต่ำ' และ 'สูง' อย่างน้อยอย่างละ 1 ตัวอย่างครับ")
 
-    # Non-Regression Auto-ML: compete full_ensemble (v3) vs selected_ensemble vs compact_pca
     n_samples = X.shape[0]
+    recency_w = _compute_recency_weights(n_samples, use_recency)
     k_best = min(28, X.shape[1])
-    candidates: dict[str, Pipeline] = {
-        "full_ensemble": Pipeline(
-            [
-                ("scaler", StandardScaler()),
-                ("clf", _make_soft_voting_ensemble()),
-            ]
-        ),
-        "selected_ensemble": Pipeline(
-            [
-                ("scaler", StandardScaler()),
-                ("select", SelectKBest(score_func=_safe_f_classif, k=k_best)),
-                ("clf", _make_soft_voting_ensemble()),
-            ]
-        ),
-    }
 
     min_class_count = min(y_hilo.count("low"), y_hilo.count("high"))
     cv_splitter = None
@@ -650,55 +670,206 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
     else:
         min_train_fold = n_samples
 
-    if n_samples >= 15 and min_train_fold >= 10:
-        n_comp = min(10, min_train_fold - 2, X.shape[1])
-        if n_comp >= 2:
-            candidates["compact_pca"] = Pipeline(
+    def _build_training_fold(train_idx: np.ndarray, include_aug: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        xs: list[np.ndarray] = [X[train_idx]]
+        ys: list[str] = list(y_arr[train_idx])
+        ws: list[float] = list(recency_w[train_idx].astype(float))
+        if include_aug:
+            for i in train_idx:
+                for aug_vec in X_aug_groups[int(i)]:
+                    xs.append(aug_vec.reshape(1, -1))
+                    ys.append(str(y_arr[int(i)]))
+                    ws.append(float(0.65 * recency_w[int(i)]))
+        return np.vstack(xs), np.array(ys), np.array(ws, dtype=np.float32)
+
+    def _make_candidate(name: str) -> Pipeline:
+        if name == "full_ensemble":
+            return Pipeline(
                 [
                     ("scaler", StandardScaler()),
-                    ("pca", PCA(n_components=n_comp, random_state=42)),
+                    ("clf", _make_soft_voting_ensemble(lr_c=0.5)),
+                ]
+            )
+        if name == "selected_ensemble":
+            return Pipeline(
+                [
+                    ("scaler", StandardScaler()),
+                    ("select", SelectKBest(score_func=_safe_f_classif, k=k_best)),
+                    ("clf", _make_soft_voting_ensemble(lr_c=0.3)),
+                ]
+            )
+        if name == "hgb_ensemble":
+            leaf = max(2, min(8, max(2, min_train_fold // 6)))
+            return Pipeline(
+                [
+                    ("scaler", StandardScaler()),
+                    ("select", SelectKBest(score_func=_safe_f_classif, k=k_best)),
                     (
                         "clf",
                         VotingClassifier(
                             estimators=[
-                                ("et", ExtraTreesClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)),
-                                ("lr", LogisticRegression(max_iter=1000, C=0.3, class_weight="balanced", random_state=42)),
+                                (
+                                    "hgb",
+                                    HistGradientBoostingClassifier(
+                                        max_iter=100,
+                                        max_depth=4,
+                                        learning_rate=0.06,
+                                        min_samples_leaf=leaf,
+                                        l2_regularization=1.0,
+                                        early_stopping=False,
+                                        random_state=42,
+                                    ),
+                                ),
+                                (
+                                    "et",
+                                    ExtraTreesClassifier(
+                                        n_estimators=90,
+                                        random_state=42,
+                                        class_weight="balanced",
+                                        n_jobs=1,
+                                    ),
+                                ),
+                                (
+                                    "lr",
+                                    LogisticRegression(
+                                        max_iter=1000,
+                                        C=0.3,
+                                        class_weight="balanced",
+                                        random_state=42,
+                                    ),
+                                ),
                             ],
                             voting="soft",
                         ),
                     ),
                 ]
             )
+        if name == "mlp_neural":
+            return Pipeline(
+                [
+                    ("scaler", StandardScaler()),
+                    ("select", SelectKBest(score_func=_safe_f_classif, k=k_best)),
+                    (
+                        "clf",
+                        MLPClassifier(
+                            hidden_layer_sizes=(64, 32),
+                            activation="relu",
+                            alpha=0.02,
+                            max_iter=350,
+                            early_stopping=False,
+                            random_state=42,
+                        ),
+                    ),
+                ]
+            )
+        n_comp = min(10, max(2, min_train_fold - 2), X.shape[1])
+        return Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("pca", PCA(n_components=n_comp, random_state=42)),
+                (
+                    "clf",
+                    VotingClassifier(
+                        estimators=[
+                            ("et", ExtraTreesClassifier(n_estimators=90, random_state=42, class_weight="balanced", n_jobs=1)),
+                            ("lr", LogisticRegression(max_iter=1000, C=0.3, class_weight="balanced", random_state=42)),
+                        ],
+                        voting="soft",
+                    ),
+                ),
+            ]
+        )
 
-    candidate_scores: dict[str, float] = {}
-    for name, pipe in candidates.items():
-        if cv_splitter is not None:
-            scores = cross_val_score(pipe, X, y_hilo, cv=cv_splitter)
-            candidate_scores[name] = float(np.mean(scores))
+    def _fit_candidate(
+        name: str,
+        pipe: Pipeline,
+        X_tr: np.ndarray,
+        y_tr: np.ndarray,
+        sw_tr: np.ndarray,
+        train_idx_orig: np.ndarray,
+    ) -> None:
+        if name == "mlp_neural":
+            X_fit, y_fit = X_tr, y_tr
+            if use_recency and len(train_idx_orig) >= 8:
+                sorted_orig = np.sort(train_idx_orig)
+                recent_n = max(1, len(sorted_orig) // 4)
+                recent_idx = sorted_orig[-recent_n:]
+                X_fit = np.vstack([X_tr, X[recent_idx]])
+                y_fit = np.concatenate([y_tr, y_arr[recent_idx]])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", ConvergenceWarning)
+                pipe.fit(X_fit, y_fit)
+        elif name == "full_ensemble":
+            pipe.fit(X_tr, y_tr)
         else:
-            pipe.fit(X, y_hilo)
-            candidate_scores[name] = float(accuracy_score(y_hilo, pipe.predict(X)))
+            if use_recency or use_augmentation:
+                pipe.fit(X_tr, y_tr, clf__sample_weight=sw_tr)
+            else:
+                pipe.fit(X_tr, y_tr)
+
+    candidate_names: list[str] = ["full_ensemble", "selected_ensemble"]
+    if n_samples >= 10:
+        candidate_names.extend(["hgb_ensemble", "mlp_neural"])
+    if n_samples >= 15 and min_train_fold >= 10 and min(10, min_train_fold - 2, X.shape[1]) >= 2:
+        candidate_names.append("compact_pca")
+
+    # Leak-free Cross-Validation Leaderboard (val_idx strictly uses ORIGINAL un-augmented audio)
+    candidate_scores: dict[str, float] = {}
+    for name in candidate_names:
+        is_baseline = name == "full_ensemble"
+        if cv_splitter is not None:
+            fold_accs: list[float] = []
+            for train_idx, val_idx in cv_splitter.split(X, y_arr):
+                pipe = _make_candidate(name)
+                if is_baseline:
+                    pipe.fit(X[train_idx], y_arr[train_idx])
+                else:
+                    X_tr, y_tr, sw_tr = _build_training_fold(train_idx, include_aug=use_augmentation)
+                    _fit_candidate(name, pipe, X_tr, y_tr, sw_tr, train_idx)
+                fold_accs.append(float(accuracy_score(y_arr[val_idx], pipe.predict(X[val_idx]))))
+            candidate_scores[name] = float(np.mean(fold_accs))
+        else:
+            all_idx = np.arange(n_samples)
+            pipe = _make_candidate(name)
+            if is_baseline:
+                pipe.fit(X, y_arr)
+            else:
+                X_tr, y_tr, sw_tr = _build_training_fold(all_idx, include_aug=use_augmentation)
+                _fit_candidate(name, pipe, X_tr, y_tr, sw_tr, all_idx)
+            candidate_scores[name] = float(accuracy_score(y_arr, pipe.predict(X)))
 
     baseline_cv_acc = candidate_scores["full_ensemble"]
     best_strategy = max(candidate_scores, key=candidate_scores.get)
     best_score = candidate_scores[best_strategy]
-    # Prefer selected_ensemble for better generalization if essentially tied with full_ensemble
-    if (
-        best_strategy == "full_ensemble"
-        and "selected_ensemble" in candidate_scores
-        and candidate_scores["selected_ensemble"] >= baseline_cv_acc - 0.005
-    ):
-        best_strategy = "selected_ensemble"
-        best_score = candidate_scores["selected_ensemble"]
 
-    hilo_pipe = candidates[best_strategy]
-    hilo_pipe.fit(X, y_hilo)
+    # If tied within 0.005 of unregularized baseline, prefer best v4/v5 candidate for better generalization
+    if best_strategy == "full_ensemble":
+        non_base = {k: v for k, v in candidate_scores.items() if k != "full_ensemble"}
+        if non_base:
+            alt_best = max(non_base, key=non_base.get)
+            if non_base[alt_best] >= baseline_cv_acc - 0.005:
+                best_strategy = alt_best
+                best_score = non_base[alt_best]
+
+    # Fit winning High/Low model on full dataset
+    all_idx = np.arange(n_samples)
+    hilo_pipe = _make_candidate(best_strategy)
+    if best_strategy == "full_ensemble":
+        hilo_pipe.fit(X, y_arr)
+        augmented_train_samples = n_samples
+    else:
+        X_full, y_full, sw_full = _build_training_fold(all_idx, include_aug=use_augmentation)
+        _fit_candidate(best_strategy, hilo_pipe, X_full, y_full, sw_full, all_idx)
+        augmented_train_samples = int(X_full.shape[0])
     hilo_cv_acc = best_score
 
-    # Modality weights breakdown via lightweight ExtraTrees on scaled features
+    # Modality weights breakdown via lightweight ExtraTrees on scaled original features
     X_scaled = StandardScaler().fit_transform(X)
     imp_clf = ExtraTreesClassifier(n_estimators=60, random_state=42, class_weight="balanced", n_jobs=1)
-    imp_clf.fit(X_scaled, y_hilo)
+    if use_recency:
+        imp_clf.fit(X_scaled, y_arr, sample_weight=recency_w)
+    else:
+        imp_clf.fit(X_scaled, y_arr)
     importances = imp_clf.feature_importances_
     m_end = audio_dim + len(MOTION_KEYS)
     p_end = m_end + 9
@@ -724,11 +895,11 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
 
     # 2. Detailed Outcome model (low / high / eleven / triple)
     if len(set(y_outcome)) >= 2:
-        outcome_clf: Any = _make_soft_voting_ensemble()
+        outcome_clf: Any = _make_soft_voting_ensemble(lr_c=0.3)
     else:
-        outcome_clf = RandomForestClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)
+        outcome_clf = RandomForestClassifier(n_estimators=90, random_state=42, class_weight="balanced", n_jobs=1)
 
-    if best_strategy == "selected_ensemble":
+    if best_strategy in ("selected_ensemble", "hgb_ensemble", "mlp_neural"):
         outcome_pipe = Pipeline(
             [
                 ("scaler", StandardScaler()),
@@ -743,7 +914,10 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
                 ("clf", outcome_clf),
             ]
         )
-    outcome_pipe.fit(X, y_outcome)
+    if use_recency:
+        outcome_pipe.fit(X, y_outcome, clf__sample_weight=recency_w)
+    else:
+        outcome_pipe.fit(X, y_outcome)
 
     # 3. Per-face (1..6) multi-label classifier
     face_pipe = Pipeline(
@@ -759,14 +933,26 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
     )
     face_pipe.fit(X, Y_faces)
 
+    sorted_scores = dict(
+        sorted(
+            ((k, round(v, 4)) for k, v in candidate_scores.items()),
+            key=lambda kv: kv[1],
+            reverse=True,
+        )
+    )
+
     bundle = {
         "feature_version": FEATURE_VERSION,
+        "brain_stage": "v5",
         "scope": scope,
         "source_users": source_users,
         "source_user_count": len(source_users),
         "selected_strategy": best_strategy,
         "baseline_cv_accuracy": round(baseline_cv_acc, 4),
-        "candidate_scores": {k: round(v, 4) for k, v in candidate_scores.items()},
+        "candidate_scores": sorted_scores,
+        "use_augmentation": use_augmentation,
+        "use_recency": use_recency,
+        "augmented_train_samples": augmented_train_samples,
         "modality_weights": modality_weights,
         "hilo_model": hilo_pipe,
         "outcome_model": outcome_pipe,
@@ -787,11 +973,16 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
     status_payload = {
         "ready": True,
         "feature_version": FEATURE_VERSION,
+        "brain_stage": "v5",
         "scope": scope,
         "source_users": source_users,
         "source_user_count": len(source_users),
         "selected_strategy": best_strategy,
         "baseline_cv_accuracy": round(baseline_cv_acc, 4),
+        "candidate_scores": sorted_scores,
+        "use_augmentation": use_augmentation,
+        "use_recency": use_recency,
+        "augmented_train_samples": augmented_train_samples,
         "modality_weights": modality_weights,
         "num_samples": len(X_list),
         "multimodal_samples": multimodal_count,
@@ -808,11 +999,16 @@ def train_models(user_id: str, pool_usernames: list[str] | None = None) -> dict[
     return {
         "status": "trained",
         "feature_version": FEATURE_VERSION,
+        "brain_stage": "v5",
         "scope": scope,
         "source_users": source_users,
         "source_user_count": len(source_users),
         "selected_strategy": best_strategy,
         "baseline_cv_accuracy": round(baseline_cv_acc, 4),
+        "candidate_scores": sorted_scores,
+        "use_augmentation": use_augmentation,
+        "use_recency": use_recency,
+        "augmented_train_samples": augmented_train_samples,
         "modality_weights": modality_weights,
         "num_samples": len(X_list),
         "multimodal_samples": multimodal_count,
@@ -830,6 +1026,7 @@ def get_model_status(user_id: str) -> dict[str, Any]:
             version = meta.get("feature_version")
             return {
                 "ready": bool(meta.get("ready", True)),
+                "brain_stage": meta.get("brain_stage"),
                 "scope": meta.get("scope", "personal"),
                 "source_users": meta.get("source_users", []),
                 "source_user_count": meta.get("source_user_count", 0),
@@ -837,6 +1034,10 @@ def get_model_status(user_id: str) -> dict[str, Any]:
                 "multimodal_samples": meta.get("multimodal_samples", 0),
                 "hilo_cv_accuracy": meta.get("hilo_cv_accuracy"),
                 "baseline_cv_accuracy": meta.get("baseline_cv_accuracy"),
+                "candidate_scores": meta.get("candidate_scores"),
+                "use_augmentation": meta.get("use_augmentation"),
+                "use_recency": meta.get("use_recency"),
+                "augmented_train_samples": meta.get("augmented_train_samples"),
                 "selected_strategy": meta.get("selected_strategy"),
                 "modality_weights": meta.get("modality_weights"),
                 "trained_at": meta.get("trained_at"),
@@ -848,6 +1049,7 @@ def get_model_status(user_id: str) -> dict[str, Any]:
     if not paths["model_path"].exists():
         return {
             "ready": False,
+            "brain_stage": None,
             "scope": "personal",
             "source_users": [],
             "source_user_count": 0,
@@ -855,6 +1057,10 @@ def get_model_status(user_id: str) -> dict[str, Any]:
             "multimodal_samples": 0,
             "hilo_cv_accuracy": None,
             "baseline_cv_accuracy": None,
+            "candidate_scores": None,
+            "use_augmentation": None,
+            "use_recency": None,
+            "augmented_train_samples": None,
             "selected_strategy": None,
             "modality_weights": None,
             "trained_at": None,
@@ -863,6 +1069,7 @@ def get_model_status(user_id: str) -> dict[str, Any]:
         }
     return {
         "ready": True,
+        "brain_stage": None,
         "scope": "personal",
         "source_users": [],
         "source_user_count": 0,
@@ -870,6 +1077,10 @@ def get_model_status(user_id: str) -> dict[str, Any]:
         "multimodal_samples": 0,
         "hilo_cv_accuracy": None,
         "baseline_cv_accuracy": None,
+        "candidate_scores": None,
+        "use_augmentation": None,
+        "use_recency": None,
+        "augmented_train_samples": None,
         "selected_strategy": None,
         "modality_weights": None,
         "trained_at": None,

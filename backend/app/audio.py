@@ -277,17 +277,12 @@ def load_and_preprocess(
     return y, TARGET_SR, raw_stats
 
 
-def extract_features_and_diagnostics(
-    wav_path: Path | str,
-    active_window_ms: tuple[float, float] | None = None,
-    plate_type: str = "clay",
+def _extract_features_from_waveform(
+    y: np.ndarray,
+    sr: int,
+    raw_stats: dict[str, Any],
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Extract v4 pure-SciPy acoustic feature vector and human-readable diagnostics."""
-    y, sr, raw_stats = load_and_preprocess(
-        wav_path,
-        active_window_ms=active_window_ms,
-        plate_type=plate_type,
-    )
+    """Extract v5 pure-SciPy acoustic feature vector and diagnostics from a preprocessed waveform."""
     duration_sec = max(float(raw_stats["duration_sec"]), 1e-3)
 
     freqs, mag, power = _compute_stft(y, sr)
@@ -431,12 +426,72 @@ def extract_features_and_diagnostics(
     return vec, diagnostics
 
 
+def extract_features_and_diagnostics(
+    wav_path: Path | str,
+    active_window_ms: tuple[float, float] | None = None,
+    plate_type: str = "clay",
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Extract v5 pure-SciPy acoustic feature vector and human-readable diagnostics."""
+    y, sr, raw_stats = load_and_preprocess(
+        wav_path,
+        active_window_ms=active_window_ms,
+        plate_type=plate_type,
+    )
+    return _extract_features_from_waveform(y, sr, raw_stats)
+
+
+def extract_features_with_augmentations(
+    wav_path: Path | str,
+    active_window_ms: tuple[float, float] | None = None,
+    plate_type: str = "clay",
+    n_aug: int = 2,
+    seed: int = 42,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Extract original acoustic feature vector plus realistic augmented variants for training folds only."""
+    y, sr, raw_stats = load_and_preprocess(
+        wav_path,
+        active_window_ms=active_window_ms,
+        plate_type=plate_type,
+    )
+    base_vec, _ = _extract_features_from_waveform(y, sr, raw_stats)
+    if n_aug <= 0:
+        return base_vec, []
+
+    rng = np.random.default_rng(seed)
+    aug_vecs: list[np.ndarray] = []
+
+    if n_aug >= 1:
+        # Variant 0: gentle room noise + slightly lower mic gain
+        noise0 = rng.normal(0.0, 0.012, size=y.shape).astype(np.float32)
+        y0 = y * 0.88 + noise0
+        p0 = float(np.max(np.abs(y0)))
+        if p0 > 1e-6:
+            y0 = (y0 / p0).astype(np.float32)
+        v0, _ = _extract_features_from_waveform(y0, sr, raw_stats)
+        aug_vecs.append(v0)
+
+    if n_aug >= 2:
+        # Variant 1: +20ms micro time-shift + slightly higher gain + mild room noise
+        shift = min(320, max(1, y.size // 20))
+        y_shift = np.zeros_like(y)
+        y_shift[shift:] = y[:-shift]
+        noise1 = rng.normal(0.0, 0.008, size=y.shape).astype(np.float32)
+        y1 = y_shift * 1.12 + noise1
+        p1 = float(np.max(np.abs(y1)))
+        if p1 > 1e-6:
+            y1 = (y1 / p1).astype(np.float32)
+        v1, _ = _extract_features_from_waveform(y1, sr, raw_stats)
+        aug_vecs.append(v1)
+
+    return base_vec, aug_vecs
+
+
 def extract_features(
     wav_path: Path | str,
     active_window_ms: tuple[float, float] | None = None,
     plate_type: str = "clay",
 ) -> np.ndarray:
-    """Thin wrapper returning only the v4 acoustic feature vector."""
+    """Thin wrapper returning only the v5 acoustic feature vector."""
     vec, _ = extract_features_and_diagnostics(
         wav_path,
         active_window_ms=active_window_ms,

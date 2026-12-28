@@ -55,8 +55,10 @@ const PLATE_TYPE_LABEL: Record<PlateType, string> = {
 }
 
 const STRATEGY_LABEL: Record<string, string> = {
-  full_ensemble: 'Full Ensemble (v3)',
-  selected_ensemble: 'Feature-Selected Ensemble (v4)',
+  full_ensemble: 'Full Ensemble (v3 ฐาน)',
+  selected_ensemble: 'Selected Ensemble (v4)',
+  hgb_ensemble: 'HistGradientBoosting + Ensemble (v5)',
+  mlp_neural: 'Neural Network MLP (v5)',
   compact_pca: 'Compact PCA Ensemble (v4)',
 }
 
@@ -65,6 +67,20 @@ const EQUIP_PLATE_KEY = 'hilo_plate_type'
 const SETUP_MODE_KEY = 'hilo_setup_mode'
 const TOP_FACE_KEY = 'hilo_top_face'
 const FRONT_FACE_KEY = 'hilo_front_face'
+const USE_AUG_KEY = 'hilo_use_aug'
+const USE_RECENCY_KEY = 'hilo_use_recency'
+const AUTO_TRAIN_KEY = 'hilo_auto_train_5'
+
+function loadStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const v = localStorage.getItem(key)
+    if (v === 'true') return true
+    if (v === 'false') return false
+  } catch {
+    // ignore
+  }
+  return fallback
+}
 
 function validFrontFaces(top: number): number[] {
   return [1, 2, 3, 4, 5, 6].filter((f) => f !== top && f !== 7 - top)
@@ -216,8 +232,11 @@ export default function App() {
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
 
-  // Train state
+  // Train state (Stage-2 Brain v5 options persisted locally)
   const [training, setTraining] = useState(false)
+  const [useAugmentation, setUseAugmentation] = useState<boolean>(() => loadStoredBool(USE_AUG_KEY, true))
+  const [useRecency, setUseRecency] = useState<boolean>(() => loadStoredBool(USE_RECENCY_KEY, true))
+  const [autoTrainOn5, setAutoTrainOn5] = useState<boolean>(() => loadStoredBool(AUTO_TRAIN_KEY, true))
 
   // Predict state
   const [predictPayload, setPredictPayload] = useState<CapturedPayload | null>(null)
@@ -295,10 +314,13 @@ export default function App() {
       } else {
         localStorage.removeItem(FRONT_FACE_KEY)
       }
+      localStorage.setItem(USE_AUG_KEY, String(useAugmentation))
+      localStorage.setItem(USE_RECENCY_KEY, String(useRecency))
+      localStorage.setItem(AUTO_TRAIN_KEY, String(autoTrainOn5))
     } catch {
       // ignore
     }
-  }, [diceType, plateType, setupMode, topFace, frontFace])
+  }, [diceType, plateType, setupMode, topFace, frontFace, useAugmentation, useRecency, autoTrainOn5])
 
   const effectiveTopFace = setupMode === 'face4' ? 4 : setupMode === 'custom' ? topFace : null
   const frontChoices = effectiveTopFace ? validFrontFaces(effectiveTopFace) : []
@@ -380,14 +402,32 @@ export default function App() {
         frontFace: safeFrontFace,
       })
       const correct = Boolean(rec.prediction_correct)
+      const nextTotal = (data?.summary.total ?? 0) + 1
+      const nextUntrained = Math.max(0, nextTotal - (data?.model.num_samples ?? 0))
+      setPrevDice(rec.dice)
+      await refresh()
+
+      let trainNote = ''
+      if (autoTrainOn5 && nextUntrained >= 5 && nextTotal >= 6) {
+        setTraining(true)
+        try {
+          const tr = await trainModel({ useAugmentation, useRecency })
+          const strat = STRATEGY_LABEL[tr.selected_strategy] ?? tr.selected_strategy
+          trainNote = ` • อัปเกรดโมเดลอัตโนมัติแล้ว (${strat}, CV ${(tr.hilo_cv_accuracy * 100).toFixed(1)}%)`
+          await refresh()
+        } catch {
+          trainNote = ' • (บันทึกเฉลยแล้ว กดเทรนใหม่ในแท็บ 2 ได้)'
+        } finally {
+          setTraining(false)
+        }
+      }
+
       setLastFeedback({
         correct,
         summary: `ออกจริง [${rec.dice.join(', ')}] รวม ${rec.sum} (${OUTCOME_LABEL[rec.outcome]}) — ทาย${
           result.hilo_prediction === 'high' ? 'สูง' : 'ต่ำ'
-        }`,
+        }${trainNote}`,
       })
-      setPrevDice(rec.dice)
-      await refresh()
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'บันทึกเฉลยไม่สำเร็จ')
     } finally {
@@ -400,14 +440,18 @@ export default function App() {
     setErrorMsg(null)
     setStatusMsg(null)
     try {
-      const res = await trainModel()
+      const res = await trainModel({ useAugmentation, useRecency })
       const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy
       const scopeText =
         res.scope === 'global'
           ? ` [Global รวม ${res.source_user_count ?? 1} บัญชี • ${res.num_samples} ตัวอย่าง]`
           : ''
+      const augText =
+        res.augmented_train_samples && res.augmented_train_samples > res.num_samples
+          ? ` (ฝึก ${res.augmented_train_samples} คลิปรวม Augmentation)`
+          : ''
       setStatusMsg(
-        `เทรน v${res.feature_version} สำเร็จ!${scopeText} เลือก ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)`,
+        `เทรน v5 สำเร็จ!${scopeText} ผู้ชนะ: ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)${augText}`,
       )
       await refresh()
     } catch (err) {
@@ -423,6 +467,7 @@ export default function App() {
   }
 
   const isAdmin = auth?.username === 'admin'
+  const untrainedCount = Math.max(0, (data?.summary.total ?? 0) - (data?.model.num_samples ?? 0))
 
   const equipmentBar = (
     <div className="space-y-2.5 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
@@ -592,7 +637,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-bold text-white">Hi-Lo Multimodal ML</h1>
               <span className="rounded-md bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-bold text-indigo-300 border border-indigo-500/30">
-                v4.2
+                v5
               </span>
             </div>
             <p className="text-xs text-slate-400">กล้องจับการเขย่า + เสียงแยกช่วงเวลา + บริบทรอบก่อน</p>
@@ -767,6 +812,27 @@ export default function App() {
             </div>
           )}
 
+          <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2.5 text-xs text-slate-300">
+            <label className="flex cursor-pointer items-center gap-2 select-none">
+              <input
+                type="checkbox"
+                checked={useAugmentation}
+                onChange={(e) => setUseAugmentation(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
+              />
+              <span>Audio Augmentation (จำลองเสียงฝึก x3 ทนเสียงรบกวน)</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 select-none">
+              <input
+                type="checkbox"
+                checked={useRecency}
+                onChange={(e) => setUseRecency(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+              />
+              <span>Recency Weighting (เน้นน้ำหนักรอบล่าสุด)</span>
+            </label>
+          </div>
+
           <button
             disabled={training}
             onClick={handleTrain}
@@ -776,12 +842,62 @@ export default function App() {
           >
             {training
               ? isAdmin
-                ? 'กำลังเทรน Global Master Model จากทุกยูสเซอร์...'
-                : 'กำลังแข่งคัดเลือกโมเดล v4...'
+                ? 'กำลังแข่งโมเดล v5 (Global) จากทุกยูสเซอร์...'
+                : 'กำลังแข่งโมเดล v5 (MLP + HGB + Ensemble)...'
               : isAdmin
-                ? 'เทรน Global Master Model (รวมข้อมูลทุกยูสเซอร์)'
-                : 'เทรนโมเดลใหม่ (Auto-ML คัดตัวที่แม่นที่สุด)'}
+                ? 'เทรน Global Master Model v5 (รวมข้อมูลทุกยูสเซอร์)'
+                : 'เทรนโมเดลใหม่ v5 (Auto-ML คัดตัวที่แม่นที่สุด)'}
           </button>
+
+          {/* Auto-ML Leaderboard (v5) */}
+          {data?.model.candidate_scores && Object.keys(data.model.candidate_scores).length > 0 && (
+            <div className="space-y-2.5 rounded-2xl border border-slate-800 bg-slate-900/75 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-slate-200">
+                  ตารางแข่ง Auto-ML Leaderboard (คะแนน CV บนเสียงจริงเท่านั้น)
+                </h3>
+                {data.model.augmented_train_samples != null &&
+                  data.model.augmented_train_samples > data.model.num_samples && (
+                    <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/30">
+                      ฝึก {data.model.augmented_train_samples} คลิป (รวม Augmentation)
+                    </span>
+                  )}
+              </div>
+              <div className="space-y-2">
+                {Object.entries(data.model.candidate_scores)
+                  .sort((a, b) => b[1] - a[1])
+                  .map(([key, score]) => {
+                    const pct = Math.round(score * 1000) / 10
+                    const isWinner = key === data.model.selected_strategy
+                    return (
+                      <div key={key} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-1.5">
+                            <span className={isWinner ? 'font-bold text-amber-300' : 'text-slate-300'}>
+                              {STRATEGY_LABEL[key] ?? key}
+                            </span>
+                            {isWinner && (
+                              <span className="rounded bg-amber-400 px-1.5 py-0.5 text-[9px] font-black text-slate-950">
+                                ชนะ
+                              </span>
+                            )}
+                          </div>
+                          <span className={isWinner ? 'font-bold text-amber-300' : 'text-slate-400'}>
+                            {pct.toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className={isWinner ? 'h-full bg-amber-400' : 'h-full bg-slate-500'}
+                            style={{ width: `${Math.min(100, Math.max(2, pct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    )
+                  })}
+              </div>
+            </div>
+          )}
 
           {/* Auto-ML Strategy & Modality Weights */}
           {data?.model.ready && !data.model.needs_retrain && (
@@ -930,6 +1046,21 @@ export default function App() {
       {/* TAB 3: PREDICT */}
       {tab === 'predict' && (
         <div className="space-y-4">
+          {untrainedCount > 0 && (data?.summary.total ?? 0) >= 6 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-600/50 bg-indigo-950/40 px-3.5 py-2.5 text-xs text-indigo-200">
+              <span>
+                มีข้อมูลใหม่ที่ยังไม่เทรน <strong>+{untrainedCount} รอบ</strong>
+              </span>
+              <button
+                type="button"
+                disabled={training}
+                onClick={handleTrain}
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {training ? 'กำลังอัปเกรด...' : 'อัปเกรดโมเดลเลย'}
+              </button>
+            </div>
+          )}
           {equipmentBar}
           {prevRollBar}
 
@@ -1159,12 +1290,25 @@ export default function App() {
                   onChange={setRevealDice}
                   title="เฉลยผลจริงหลังเปิดฝา (บันทึกเพื่อสอนโมเดลต่อ)"
                 />
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoTrainOn5}
+                    onChange={(e) => setAutoTrainOn5(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+                  />
+                  เทรนอัตโนมัติทุก 5 เฉลย (Auto-Train v5)
+                </label>
                 <button
-                  disabled={!predictPayload || savingReveal}
+                  disabled={!predictPayload || savingReveal || training}
                   onClick={handleRevealAndLearn}
                   className="w-full rounded-xl bg-indigo-600 py-2.5 text-sm font-bold text-white transition hover:bg-indigo-500 disabled:opacity-40"
                 >
-                  {savingReveal ? 'กำลังบันทึกเฉลย...' : 'บันทึกเฉลย + เก็บเข้า Dataset'}
+                  {savingReveal
+                    ? 'กำลังบันทึกเฉลย...'
+                    : training
+                      ? 'กำลังอัปเกรดโมเดลอัตโนมัติ...'
+                      : 'บันทึกเฉลย + เก็บเข้า Dataset'}
                 </button>
                 {lastFeedback && (
                   <div
