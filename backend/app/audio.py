@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 from scipy.fft import dct
-from scipy.signal import find_peaks, resample_poly, stft
+from scipy.signal import butter, find_peaks, resample_poly, sosfiltfilt, stft
 
 TARGET_SR = 16000
 N_FFT = 512
@@ -28,6 +28,9 @@ HOP_LENGTH = 256
 N_MELS = 40
 FMIN = 50.0
 FMAX = 4000.0
+
+# Precompute 4th-order Butterworth band-pass filter (80-4000 Hz) to cut rumble & hiss
+_BANDPASS_SOS = butter(4, [80.0, 4000.0], btype="bandpass", fs=TARGET_SR, output="sos")
 
 
 def _resample_audio(y: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
@@ -206,8 +209,12 @@ def convert_to_wav_16k(raw_bytes: bytes, filename: str = "audio.wav") -> bytes:
         return Path(dst_tmp.name).read_bytes()
 
 
-def load_and_preprocess(wav_path: Path | str) -> tuple[np.ndarray, int, dict[str, Any]]:
-    """Load WAV, measure raw signal stats, trim silence, normalize, pre-emphasize, and pad."""
+def load_and_preprocess(
+    wav_path: Path | str,
+    active_window_ms: tuple[float, float] | None = None,
+    plate_type: str = "clay",
+) -> tuple[np.ndarray, int, dict[str, Any]]:
+    """Load WAV, apply optional AV-Sync windowing, trim silence, bandpass filter, normalize, pre-emphasize, and pad."""
     data, sr = sf.read(str(wav_path), always_2d=False)
     if data.ndim > 1:
         data = np.mean(data, axis=1)
@@ -215,9 +222,26 @@ def load_and_preprocess(wav_path: Path | str) -> tuple[np.ndarray, int, dict[str
     if y.size == 0:
         raise ValueError("Empty audio file")
 
+    # 1. Audio-Video Sync Windowing (safe fallback for short 1-shake rounds)
+    av_synced = False
+    if active_window_ms is not None:
+        start_ms, end_ms = active_window_ms
+        if end_ms > start_ms:
+            s_idx = max(0, int(((start_ms - 150.0) / 1000.0) * TARGET_SR))
+            e_idx = min(len(y), int(((end_ms + 450.0) / 1000.0) * TARGET_SR))
+            y_win = y[s_idx:e_idx]
+            if y_win.size >= int(0.35 * TARGET_SR) and float(np.max(np.abs(y_win))) >= 0.005:
+                y = y_win
+                av_synced = True
+
+    # 2. Gentle silence trim
     y_trimmed = _trim_silence(y, top_db=35.0)
     if y_trimmed.size >= int(0.15 * TARGET_SR):
         y = y_trimmed
+
+    # 3. Butterworth band-pass filter (80-4000 Hz)
+    if y.size >= 128:
+        y = sosfiltfilt(_BANDPASS_SOS, y).astype(np.float32)
 
     raw_peak = float(np.max(np.abs(y)))
     raw_rms = float(np.sqrt(np.mean(y * y))) if y.size else 0.0
@@ -236,13 +260,15 @@ def load_and_preprocess(wav_path: Path | str) -> tuple[np.ndarray, int, dict[str
         "raw_rms_db": round(raw_rms_db, 2),
         "duration_sec": round(duration_sec, 3),
         "signal_quality": signal_quality,
+        "av_synced": av_synced,
     }
 
     if raw_peak > 1e-6:
         y = y / raw_peak
 
-    # Pre-emphasis to lift muffled high-mid transients from clay-damped cups
-    y = np.append(y[0], y[1:] - 0.95 * y[:-1]).astype(np.float32)
+    # Plate-aware pre-emphasis: clay-damped plates need stronger lift for muffled dice clicks
+    coef = 0.97 if plate_type == "clay" else 0.90
+    y = np.append(y[0], y[1:] - coef * y[:-1]).astype(np.float32)
 
     min_samples = int(0.5 * TARGET_SR)
     if y.size < min_samples:
@@ -251,9 +277,17 @@ def load_and_preprocess(wav_path: Path | str) -> tuple[np.ndarray, int, dict[str
     return y, TARGET_SR, raw_stats
 
 
-def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, dict[str, Any]]:
-    """Extract v3 pure-SciPy acoustic feature vector and human-readable diagnostics."""
-    y, sr, raw_stats = load_and_preprocess(wav_path)
+def extract_features_and_diagnostics(
+    wav_path: Path | str,
+    active_window_ms: tuple[float, float] | None = None,
+    plate_type: str = "clay",
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Extract v4 pure-SciPy acoustic feature vector and human-readable diagnostics."""
+    y, sr, raw_stats = load_and_preprocess(
+        wav_path,
+        active_window_ms=active_window_ms,
+        plate_type=plate_type,
+    )
     duration_sec = max(float(raw_stats["duration_sec"]), 1e-3)
 
     freqs, mag, power = _compute_stft(y, sr)
@@ -288,6 +322,18 @@ def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, 
     settle_onset = _compute_onset_env(s_power)
     settle_centroid = (s_freqs[:, np.newaxis] * s_mag).sum(axis=0) / s_mag_sum
     _, settle_rms = _frame_zcr_and_rms(y_settle)
+
+    # Settle decay slope & settle impact count (helps distinguish damped stops vs rolling bounces)
+    if settle_rms.size >= 2:
+        t_axis = np.linspace(0.0, 1.0, settle_rms.size, dtype=np.float32)
+        mean_s_rms = float(np.mean(settle_rms)) + 1e-6
+        decay_slope = float(np.polyfit(t_axis, settle_rms, 1)[0] / mean_s_rms)
+    else:
+        decay_slope = 0.0
+
+    s_peak_h = float(np.mean(settle_onset) + 0.6 * np.std(settle_onset))
+    s_peaks, _ = find_peaks(settle_onset, height=max(s_peak_h, 1e-5), distance=2)
+    settle_impact_count = int(len(s_peaks))
 
     # 3. Impulse / impact timing features via scipy peak detection
     peak_height = float(np.mean(onset_env) + 0.75 * np.std(onset_env))
@@ -359,6 +405,8 @@ def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, 
                 mid_band_ratio,
                 high_band_ratio,
                 settle_energy_ratio,
+                decay_slope,
+                float(settle_impact_count),
             ],
             dtype=np.float32,
         ),
@@ -371,7 +419,10 @@ def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, 
         "signal_quality": raw_stats["signal_quality"],
         "duration_sec": raw_stats["duration_sec"],
         "raw_rms_db": raw_stats["raw_rms_db"],
+        "av_synced": raw_stats["av_synced"],
         "impact_count": impact_count,
+        "settle_impact_count": settle_impact_count,
+        "decay_slope": round(decay_slope, 4),
         "low_band_ratio": round(low_band_ratio, 4),
         "mid_band_ratio": round(mid_band_ratio, 4),
         "high_band_ratio": round(high_band_ratio, 4),
@@ -380,7 +431,15 @@ def extract_features_and_diagnostics(wav_path: Path | str) -> tuple[np.ndarray, 
     return vec, diagnostics
 
 
-def extract_features(wav_path: Path | str) -> np.ndarray:
-    """Thin wrapper returning only the v3 acoustic feature vector."""
-    vec, _ = extract_features_and_diagnostics(wav_path)
+def extract_features(
+    wav_path: Path | str,
+    active_window_ms: tuple[float, float] | None = None,
+    plate_type: str = "clay",
+) -> np.ndarray:
+    """Thin wrapper returning only the v4 acoustic feature vector."""
+    vec, _ = extract_features_and_diagnostics(
+        wav_path,
+        active_window_ms=active_window_ms,
+        plate_type=plate_type,
+    )
     return vec

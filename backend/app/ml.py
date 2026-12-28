@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from datetime import datetime, timezone
@@ -11,7 +12,9 @@ from typing import Any
 
 import joblib
 import numpy as np
+from sklearn.decomposition import PCA
 from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier, VotingClassifier
+from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score
 from sklearn.model_selection import StratifiedKFold, cross_val_score
@@ -22,7 +25,10 @@ from sklearn.preprocessing import StandardScaler
 from .audio import convert_to_wav_16k, extract_features, extract_features_and_diagnostics
 from .storage import delete_object, sync_download_file, sync_upload_file
 
-FEATURE_VERSION = 3
+FEATURE_VERSION = 4
+
+VALID_DICE_TYPES = ("translucent", "opaque")
+VALID_PLATE_TYPES = ("clay", "normal")
 
 MOTION_KEYS = [
     "has_video",
@@ -35,6 +41,8 @@ MOTION_KEYS = [
     "horizontal_energy",
     "settle_deceleration",
     "final_impact_energy",
+    "active_start_ms",
+    "active_end_ms",
 ]
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -135,17 +143,63 @@ def prev_dice_to_vector(prev_dice: list[int] | None) -> np.ndarray:
     return np.array([1.0, total / 18.0, 1.0 if total >= 11 else 0.0, *counts], dtype=np.float32)
 
 
+def sanitize_equipment(dice_type: str | None, plate_type: str | None) -> tuple[str, str]:
+    d = (dice_type or "opaque").strip().lower()
+    p = (plate_type or "clay").strip().lower()
+    return (
+        d if d in VALID_DICE_TYPES else "opaque",
+        p if p in VALID_PLATE_TYPES else "clay",
+    )
+
+
+def equipment_to_vector(dice_type: str | None, plate_type: str | None) -> np.ndarray:
+    d, p = sanitize_equipment(dice_type, plate_type)
+    is_trans = 1.0 if d == "translucent" else 0.0
+    is_opq = 1.0 if d == "opaque" else 0.0
+    is_clay = 1.0 if p == "clay" else 0.0
+    is_norm = 1.0 if p == "normal" else 0.0
+    return np.array(
+        [is_trans, is_opq, is_clay, is_norm, is_trans * is_clay, is_opq * is_norm],
+        dtype=np.float32,
+    )
+
+
+def _extract_active_window(motion: dict[str, Any] | None) -> tuple[float, float] | None:
+    if not motion or not isinstance(motion, dict):
+        return None
+    try:
+        has_vid = float(motion.get("has_video", 0.0))
+        start_ms = float(motion.get("active_start_ms", 0.0))
+        end_ms = float(motion.get("active_end_ms", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if has_vid >= 0.5 and end_ms > start_ms:
+        return (start_ms, end_ms)
+    return None
+
+
+def _safe_f_classif(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scores, pvals = f_classif(X, y)
+    scores = np.nan_to_num(scores, nan=0.0, posinf=0.0, neginf=0.0)
+    pvals = np.nan_to_num(pvals, nan=1.0, posinf=1.0, neginf=1.0)
+    return scores, pvals
+
+
 def build_feature_vector(
     audio_vec: np.ndarray,
     motion: dict[str, Any] | None,
     prev_dice: list[int] | None,
+    dice_type: str | None = None,
+    plate_type: str | None = None,
 ) -> np.ndarray:
-    """Fuse audio, camera shake motion, and previous-roll context into one feature vector."""
+    """Fuse audio, camera shake motion, previous-roll context, and equipment into one vector."""
     vec = np.concatenate(
         [
             audio_vec.astype(np.float32),
             motion_to_vector(motion),
             prev_dice_to_vector(prev_dice),
+            equipment_to_vector(dice_type, plate_type),
         ]
     ).astype(np.float32)
     return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
@@ -287,6 +341,8 @@ def add_sample(
     motion: dict[str, Any] | None = None,
     prev_dice: list[int] | None = None,
     predicted_hilo: str | None = None,
+    dice_type: str = "opaque",
+    plate_type: str = "clay",
 ) -> dict[str, Any]:
     paths = _user_paths(user_id)
     outcome = derive_outcome(dice)
@@ -300,6 +356,7 @@ def add_sample(
 
     clean_motion = sanitize_motion(motion)
     clean_prev = sanitize_prev_dice(prev_dice)
+    clean_dice_type, clean_plate_type = sanitize_equipment(dice_type, plate_type)
     pred = predicted_hilo if predicted_hilo in ("low", "high") else None
     prediction_correct = (pred == hilo_binary) if pred is not None else None
 
@@ -310,6 +367,8 @@ def add_sample(
         "outcome": outcome,
         "hilo_binary": hilo_binary,
         "note": note,
+        "dice_type": clean_dice_type,
+        "plate_type": clean_plate_type,
         "motion": clean_motion,
         "prev_dice": clean_prev,
         "predicted_hilo": pred,
@@ -350,17 +409,24 @@ def train_models(user_id: str) -> dict[str, Any]:
     y_faces: list[list[int]] = []
     multimodal_count = 0
 
+    audio_dim = 0
     for it in items:
         wav_path = paths["samples_dir"] / it["file"]
         sync_download_file(wav_path, f"{_remote_prefix(user_id)}/samples/{it['file']}")
         if not wav_path.exists():
             continue
-        audio_feats = extract_features(wav_path)
         motion = it.get("motion")
         prev_dice = it.get("prev_dice")
+        d_type, p_type = sanitize_equipment(it.get("dice_type"), it.get("plate_type"))
+        audio_feats = extract_features(
+            wav_path,
+            active_window_ms=_extract_active_window(motion),
+            plate_type=p_type,
+        )
+        audio_dim = int(audio_feats.shape[0])
         if isinstance(motion, dict) and float(motion.get("has_video", 0.0)) >= 0.5:
             multimodal_count += 1
-        fused = build_feature_vector(audio_feats, motion, prev_dice)
+        fused = build_feature_vector(audio_feats, motion, prev_dice, d_type, p_type)
         X_list.append(fused)
         y_hilo.append(it["hilo_binary"])
         y_outcome.append(it["outcome"])
@@ -376,23 +442,103 @@ def train_models(user_id: str) -> dict[str, Any]:
     if len(set(y_hilo)) < 2:
         raise ValueError("ต้องมีข้อมูลทั้งฝั่ง 'ต่ำ' และ 'สูง' อย่างน้อยอย่างละ 1 ตัวอย่างครับ")
 
-    # 1. Binary High/Low soft-voting ensemble
-    hilo_pipe = Pipeline(
-        [
-            ("scaler", StandardScaler()),
-            ("clf", _make_soft_voting_ensemble()),
-        ]
-    )
-    hilo_pipe.fit(X, y_hilo)
+    # Non-Regression Auto-ML: compete full_ensemble (v3) vs selected_ensemble vs compact_pca
+    n_samples = X.shape[0]
+    k_best = min(28, X.shape[1])
+    candidates: dict[str, Pipeline] = {
+        "full_ensemble": Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("clf", _make_soft_voting_ensemble()),
+            ]
+        ),
+        "selected_ensemble": Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("select", SelectKBest(score_func=_safe_f_classif, k=k_best)),
+                ("clf", _make_soft_voting_ensemble()),
+            ]
+        ),
+    }
 
     min_class_count = min(y_hilo.count("low"), y_hilo.count("high"))
+    cv_splitter = None
     if min_class_count >= 3:
         n_splits = min(5, min_class_count)
-        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
-        cv_scores = cross_val_score(hilo_pipe, X, y_hilo, cv=cv)
-        hilo_cv_acc = float(np.mean(cv_scores))
+        cv_splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+        min_train_fold = n_samples - math.ceil(n_samples / n_splits)
     else:
-        hilo_cv_acc = float(accuracy_score(y_hilo, hilo_pipe.predict(X)))
+        min_train_fold = n_samples
+
+    if n_samples >= 15 and min_train_fold >= 10:
+        n_comp = min(10, min_train_fold - 2, X.shape[1])
+        if n_comp >= 2:
+            candidates["compact_pca"] = Pipeline(
+                [
+                    ("scaler", StandardScaler()),
+                    ("pca", PCA(n_components=n_comp, random_state=42)),
+                    (
+                        "clf",
+                        VotingClassifier(
+                            estimators=[
+                                ("et", ExtraTreesClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)),
+                                ("lr", LogisticRegression(max_iter=1000, C=0.3, class_weight="balanced", random_state=42)),
+                            ],
+                            voting="soft",
+                        ),
+                    ),
+                ]
+            )
+
+    candidate_scores: dict[str, float] = {}
+    for name, pipe in candidates.items():
+        if cv_splitter is not None:
+            scores = cross_val_score(pipe, X, y_hilo, cv=cv_splitter)
+            candidate_scores[name] = float(np.mean(scores))
+        else:
+            pipe.fit(X, y_hilo)
+            candidate_scores[name] = float(accuracy_score(y_hilo, pipe.predict(X)))
+
+    baseline_cv_acc = candidate_scores["full_ensemble"]
+    best_strategy = max(candidate_scores, key=candidate_scores.get)
+    best_score = candidate_scores[best_strategy]
+    # Prefer selected_ensemble for better generalization if essentially tied with full_ensemble
+    if (
+        best_strategy == "full_ensemble"
+        and "selected_ensemble" in candidate_scores
+        and candidate_scores["selected_ensemble"] >= baseline_cv_acc - 0.005
+    ):
+        best_strategy = "selected_ensemble"
+        best_score = candidate_scores["selected_ensemble"]
+
+    hilo_pipe = candidates[best_strategy]
+    hilo_pipe.fit(X, y_hilo)
+    hilo_cv_acc = best_score
+
+    # Modality weights breakdown via lightweight ExtraTrees on scaled features
+    X_scaled = StandardScaler().fit_transform(X)
+    imp_clf = ExtraTreesClassifier(n_estimators=60, random_state=42, class_weight="balanced", n_jobs=1)
+    imp_clf.fit(X_scaled, y_hilo)
+    importances = imp_clf.feature_importances_
+    m_end = audio_dim + len(MOTION_KEYS)
+    p_end = m_end + 9
+    e_end = p_end + 6
+    raw_weights = {
+        "audio": float(np.sum(importances[:audio_dim])),
+        "motion": float(np.sum(importances[audio_dim:m_end])),
+        "prev_dice": float(np.sum(importances[m_end:p_end])),
+        "equipment": float(np.sum(importances[p_end:e_end])),
+    }
+    total_w = sum(raw_weights.values())
+    if total_w > 1e-8:
+        pct_raw = {k: (v / total_w) * 100.0 for k, v in raw_weights.items()}
+        modality_weights = {k: int(round(v)) for k, v in pct_raw.items()}
+        diff = 100 - sum(modality_weights.values())
+        if diff != 0:
+            top_k = max(modality_weights, key=modality_weights.get)
+            modality_weights[top_k] = max(0, modality_weights[top_k] + diff)
+    else:
+        modality_weights = {"audio": 50, "motion": 25, "prev_dice": 15, "equipment": 10}
 
     # 2. Detailed Outcome model (low / high / eleven / triple)
     if len(set(y_outcome)) >= 2:
@@ -400,12 +546,21 @@ def train_models(user_id: str) -> dict[str, Any]:
     else:
         outcome_clf = RandomForestClassifier(n_estimators=100, random_state=42, class_weight="balanced", n_jobs=1)
 
-    outcome_pipe = Pipeline(
-        [
-            ("scaler", StandardScaler()),
-            ("clf", outcome_clf),
-        ]
-    )
+    if best_strategy == "selected_ensemble":
+        outcome_pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("select", SelectKBest(score_func=_safe_f_classif, k=k_best)),
+                ("clf", outcome_clf),
+            ]
+        )
+    else:
+        outcome_pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("clf", outcome_clf),
+            ]
+        )
     outcome_pipe.fit(X, y_outcome)
 
     # 3. Per-face (1..6) multi-label classifier
@@ -424,6 +579,10 @@ def train_models(user_id: str) -> dict[str, Any]:
 
     bundle = {
         "feature_version": FEATURE_VERSION,
+        "selected_strategy": best_strategy,
+        "baseline_cv_accuracy": round(baseline_cv_acc, 4),
+        "candidate_scores": {k: round(v, 4) for k, v in candidate_scores.items()},
+        "modality_weights": modality_weights,
         "hilo_model": hilo_pipe,
         "outcome_model": outcome_pipe,
         "face_model": face_pipe,
@@ -443,6 +602,9 @@ def train_models(user_id: str) -> dict[str, Any]:
     status_payload = {
         "ready": True,
         "feature_version": FEATURE_VERSION,
+        "selected_strategy": best_strategy,
+        "baseline_cv_accuracy": round(baseline_cv_acc, 4),
+        "modality_weights": modality_weights,
         "num_samples": len(X_list),
         "multimodal_samples": multimodal_count,
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
@@ -458,6 +620,9 @@ def train_models(user_id: str) -> dict[str, Any]:
     return {
         "status": "trained",
         "feature_version": FEATURE_VERSION,
+        "selected_strategy": best_strategy,
+        "baseline_cv_accuracy": round(baseline_cv_acc, 4),
+        "modality_weights": modality_weights,
         "num_samples": len(X_list),
         "multimodal_samples": multimodal_count,
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
@@ -477,6 +642,9 @@ def get_model_status(user_id: str) -> dict[str, Any]:
                 "num_samples": meta.get("num_samples", 0),
                 "multimodal_samples": meta.get("multimodal_samples", 0),
                 "hilo_cv_accuracy": meta.get("hilo_cv_accuracy"),
+                "baseline_cv_accuracy": meta.get("baseline_cv_accuracy"),
+                "selected_strategy": meta.get("selected_strategy"),
+                "modality_weights": meta.get("modality_weights"),
                 "trained_at": meta.get("trained_at"),
                 "feature_version": version,
                 "needs_retrain": version != FEATURE_VERSION,
@@ -489,6 +657,9 @@ def get_model_status(user_id: str) -> dict[str, Any]:
             "num_samples": 0,
             "multimodal_samples": 0,
             "hilo_cv_accuracy": None,
+            "baseline_cv_accuracy": None,
+            "selected_strategy": None,
+            "modality_weights": None,
             "trained_at": None,
             "feature_version": None,
             "needs_retrain": False,
@@ -498,6 +669,9 @@ def get_model_status(user_id: str) -> dict[str, Any]:
         "num_samples": 0,
         "multimodal_samples": 0,
         "hilo_cv_accuracy": None,
+        "baseline_cv_accuracy": None,
+        "selected_strategy": None,
+        "modality_weights": None,
         "trained_at": None,
         "feature_version": None,
         "needs_retrain": True,
@@ -510,6 +684,8 @@ def predict_audio(
     filename: str = "predict.wav",
     motion: dict[str, Any] | None = None,
     prev_dice: list[int] | None = None,
+    dice_type: str = "opaque",
+    plate_type: str = "clay",
 ) -> dict[str, Any]:
     paths = _user_paths(user_id)
     sync_download_file(paths["model_path"], f"{_remote_prefix(user_id)}/models/hilo_model.joblib")
@@ -518,38 +694,33 @@ def predict_audio(
 
     bundle = _load_model_bundle(user_id)
     if bundle.get("feature_version") != FEATURE_VERSION:
-        raise ValueError("อัปเกรดระบบวิเคราะห์แบบใหม่แล้ว กรุณากด Train Model ใหม่อีกครั้งครับ")
+        raise ValueError("อัปเกรดระบบวิเคราะห์เป็น v4 แล้ว กรุณากด Train Model ใหม่อีกครั้งครับ")
 
+    clean_dice_type, clean_plate_type = sanitize_equipment(dice_type, plate_type)
     wav_bytes = convert_to_wav_16k(raw_bytes, filename=filename)
     tmp_path = paths["model_dir"] / f"_tmp_{uuid.uuid4().hex[:8]}.wav"
     try:
         tmp_path.write_bytes(wav_bytes)
-        audio_feats, audio_diag = extract_features_and_diagnostics(tmp_path)
+        audio_feats, audio_diag = extract_features_and_diagnostics(
+            tmp_path,
+            active_window_ms=_extract_active_window(motion),
+            plate_type=clean_plate_type,
+        )
     finally:
         if tmp_path.exists():
             tmp_path.unlink()
 
-    feats = build_feature_vector(audio_feats, motion, prev_dice).reshape(1, -1)
+    feats = build_feature_vector(audio_feats, motion, prev_dice, clean_dice_type, clean_plate_type).reshape(1, -1)
 
     hilo_model: Pipeline = bundle["hilo_model"]
     outcome_model: Pipeline = bundle["outcome_model"]
     face_model: Pipeline = bundle["face_model"]
 
-    # High / Low probabilities
+    # Raw High / Low probabilities from ensemble
     hilo_classes = list(hilo_model.classes_)
     hilo_probs_raw = hilo_model.predict_proba(feats)[0]
-    hilo_probs = {cls: round(float(p), 4) for cls, p in zip(hilo_classes, hilo_probs_raw)}
-    hilo_pred = max(hilo_probs, key=hilo_probs.get)
-
-    p_high = hilo_probs.get("high", 0.0)
-    p_low = hilo_probs.get("low", 0.0)
-    confidence_score = round(abs(p_high - p_low) * 100.0, 1)
-    if confidence_score >= 35.0:
-        confidence_level = "สูง"
-    elif confidence_score >= 15.0:
-        confidence_level = "ปานกลาง"
-    else:
-        confidence_level = "ต่ำ (สูสี)"
+    raw_hilo_map = {cls: float(p) for cls, p in zip(hilo_classes, hilo_probs_raw)}
+    p_high_model = raw_hilo_map.get("high", 1.0 - raw_hilo_map.get("low", 0.5))
 
     # Detailed outcome probabilities
     out_classes = list(outcome_model.classes_)
@@ -559,6 +730,45 @@ def predict_audio(
     # Per-face (1..6) probabilities
     face_probs_raw = face_model.predict_proba(feats)[0]
     face_probs = {str(face): round(float(p), 4) for face, p in zip(range(1, 7), face_probs_raw)}
+
+    # Probabilistic Consistency & Fusion with Expected Sum from 1-6 faces
+    face_weight_sum = sum(face_probs.values()) + 1e-6
+    expected_sum = round(
+        3.0 * sum(face * face_probs[str(face)] for face in range(1, 7)) / face_weight_sum,
+        2,
+    )
+    p_high_face = 1.0 / (1.0 + math.exp(-(expected_sum - 10.5) / 1.8))
+    p_high_blended = round(0.80 * p_high_model + 0.20 * p_high_face, 4)
+    p_low_blended = round(1.0 - p_high_blended, 4)
+    hilo_probs = {"low": p_low_blended, "high": p_high_blended}
+    hilo_pred = "high" if p_high_blended >= p_low_blended else "low"
+
+    model_side = "high" if p_high_model >= 0.5 else "low"
+    face_side = "high" if expected_sum >= 10.5 else "low"
+    models_agree = model_side == face_side
+
+    confidence_score = round(abs(p_high_blended - p_low_blended) * 100.0, 1)
+    if confidence_score >= 35.0:
+        confidence_level = "สูง"
+    elif confidence_score >= 15.0:
+        confidence_level = "ปานกลาง"
+    else:
+        confidence_level = "ต่ำ (สูสี)"
+
+    # Smart skip-round recommendation
+    sig_q = audio_diag.get("signal_quality", "good")
+    if sig_q == "too_short":
+        recommendation = {"action": "skip", "label": "แนะนำ: ข้ามรอบนี้", "reason": "เสียงสั้นเกินไป อาจอัดไม่ทันช่วงเขย่า/หยุด"}
+    elif sig_q == "quiet":
+        recommendation = {"action": "skip", "label": "แนะนำ: ข้ามรอบนี้", "reason": "เสียงเบาเกินไป สัญญาณรบกวนอาจกลบเสียงลูกเต๋า"}
+    elif confidence_score < 12.0:
+        recommendation = {"action": "skip", "label": "แนะนำ: ข้ามรอบนี้", "reason": "ความน่าจะเป็นสูง-ต่ำสูสีกันมากเกินไป"}
+    elif not models_agree and confidence_score < 22.0:
+        recommendation = {"action": "skip", "label": "แนะนำ: ข้ามรอบนี้", "reason": "ผลสูง-ต่ำกับแต้มคาดการณ์หน้า 1-6 ขัดแย้งกัน"}
+    else:
+        side_th = "สูง" if hilo_pred == "high" else "ต่ำ"
+        reason = "สัญญาณชัดและโมเดลสอดคล้องกัน" if models_agree else f"สัญญาณฝั่ง{side_th}ชัดกว่าแต้มรวมเฉลี่ย"
+        recommendation = {"action": hilo_pred, "label": f"แนะนำ: {side_th}", "reason": reason}
 
     ranked_faces = sorted(
         [{"face": int(k), "probability": v} for k, v in face_probs.items()],
@@ -577,6 +787,12 @@ def predict_audio(
         "top_3_dice": ranked_faces[:3],
         "confidence_score": confidence_score,
         "confidence_level": confidence_level,
+        "expected_sum": expected_sum,
+        "models_agree": models_agree,
+        "recommendation": recommendation,
+        "modality_weights": bundle.get("modality_weights"),
+        "selected_strategy": bundle.get("selected_strategy"),
+        "equipment": {"dice_type": clean_dice_type, "plate_type": clean_plate_type},
         "shake_profile": shake_profile,
         "audio_diagnostics": audio_diag,
     }

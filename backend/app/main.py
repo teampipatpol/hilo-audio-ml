@@ -122,6 +122,8 @@ async def create_sample(
     motion: str = Form(""),
     prev_dice: str = Form(""),
     predicted_hilo: str = Form(""),
+    dice_type: str = Form("opaque"),
+    plate_type: str = Form("clay"),
     user: str = Depends(get_current_user),
 ):
     raw = await audio.read()
@@ -139,6 +141,8 @@ async def create_sample(
             motion_obj if isinstance(motion_obj, dict) else None,
             prev_obj if isinstance(prev_obj, list) else None,
             pred_val,
+            dice_type,
+            plate_type,
         )
         return record
     except Exception as exc:
@@ -166,6 +170,8 @@ async def run_predict(
     audio: UploadFile = File(...),
     motion: str = Form(""),
     prev_dice: str = Form(""),
+    dice_type: str = Form("opaque"),
+    plate_type: str = Form("clay"),
     user: str = Depends(get_current_user),
 ):
     raw = await audio.read()
@@ -179,6 +185,8 @@ async def run_predict(
             audio.filename or "predict.wav",
             motion_obj if isinstance(motion_obj, dict) else None,
             prev_obj if isinstance(prev_obj, list) else None,
+            dice_type,
+            plate_type,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

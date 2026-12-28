@@ -3,6 +3,22 @@ export interface AuthSession {
   username: string
 }
 
+export type DiceType = 'translucent' | 'opaque'
+export type PlateType = 'clay' | 'normal'
+
+export interface ModalityWeights {
+  audio: number
+  motion: number
+  prev_dice: number
+  equipment: number
+}
+
+export interface Recommendation {
+  action: 'low' | 'high' | 'skip'
+  label: string
+  reason: string
+}
+
 export interface MotionTelemetry {
   has_video: number
   shake_count: number
@@ -14,6 +30,8 @@ export interface MotionTelemetry {
   horizontal_energy: number
   settle_deceleration: number
   final_impact_energy: number
+  active_start_ms?: number
+  active_end_ms?: number
 }
 
 export interface ShakeProfile {
@@ -30,7 +48,10 @@ export interface AudioDiagnostics {
   signal_quality: 'good' | 'quiet' | 'too_short'
   duration_sec: number
   raw_rms_db: number
+  av_synced?: boolean
   impact_count: number
+  settle_impact_count?: number
+  decay_slope?: number
   low_band_ratio: number
   mid_band_ratio: number
   high_band_ratio: number
@@ -42,6 +63,9 @@ export interface ModelStatus {
   num_samples: number
   multimodal_samples: number
   hilo_cv_accuracy: number | null
+  baseline_cv_accuracy?: number | null
+  selected_strategy?: string | null
+  modality_weights?: ModalityWeights | null
   trained_at: string | null
   feature_version: number | null
   needs_retrain: boolean
@@ -54,6 +78,8 @@ export interface SampleRecord {
   outcome: 'low' | 'high' | 'eleven' | 'triple'
   hilo_binary: 'low' | 'high'
   note: string
+  dice_type?: DiceType
+  plate_type?: PlateType
   motion?: MotionTelemetry | null
   prev_dice?: [number, number, number] | null
   predicted_hilo?: 'low' | 'high' | null
@@ -90,6 +116,12 @@ export interface PredictResponse {
   top_3_dice: { face: number; probability: number }[]
   confidence_score: number
   confidence_level: string
+  expected_sum?: number
+  models_agree?: boolean
+  recommendation?: Recommendation
+  modality_weights?: ModalityWeights | null
+  selected_strategy?: string | null
+  equipment?: { dice_type: DiceType; plate_type: PlateType }
   shake_profile: ShakeProfile
   audio_diagnostics: AudioDiagnostics
 }
@@ -184,6 +216,8 @@ export async function uploadSample(
     motion?: MotionTelemetry | null
     prevDice?: [number, number, number] | null
     predictedHilo?: 'low' | 'high' | null
+    diceType?: DiceType
+    plateType?: PlateType
   },
 ): Promise<SampleRecord> {
   const form = new FormData()
@@ -200,6 +234,12 @@ export async function uploadSample(
   }
   if (options?.predictedHilo) {
     form.append('predicted_hilo', options.predictedHilo)
+  }
+  if (options?.diceType) {
+    form.append('dice_type', options.diceType)
+  }
+  if (options?.plateType) {
+    form.append('plate_type', options.plateType)
   }
   const res = await fetch('/api/samples', {
     method: 'POST',
@@ -220,6 +260,9 @@ export async function deleteSample(id: string): Promise<void> {
 export async function trainModel(): Promise<{
   status: string
   feature_version: number
+  selected_strategy: string
+  baseline_cv_accuracy: number
+  modality_weights: ModalityWeights
   num_samples: number
   multimodal_samples: number
   hilo_cv_accuracy: number
@@ -237,6 +280,8 @@ export async function predictAudio(
   options?: {
     motion?: MotionTelemetry | null
     prevDice?: [number, number, number] | null
+    diceType?: DiceType
+    plateType?: PlateType
   },
 ): Promise<PredictResponse> {
   const form = new FormData()
@@ -246,6 +291,12 @@ export async function predictAudio(
   }
   if (options?.prevDice) {
     form.append('prev_dice', JSON.stringify(options.prevDice))
+  }
+  if (options?.diceType) {
+    form.append('dice_type', options.diceType)
+  }
+  if (options?.plateType) {
+    form.append('plate_type', options.plateType)
   }
   const res = await fetch('/api/predict', {
     method: 'POST',

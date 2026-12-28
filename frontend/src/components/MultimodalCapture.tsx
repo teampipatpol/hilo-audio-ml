@@ -19,6 +19,12 @@ const HUD_W = 320
 const HUD_H = 240
 const SAMPLE_INTERVAL_MS = 50 // 20 FPS
 
+// Center cup-targeting ROI bounds on the 64x48 processing grid (~60% x 63%)
+const ROI_X0 = 13
+const ROI_X1 = 51
+const ROI_Y0 = 9
+const ROI_Y1 = 39
+
 const EMPTY_MOTION: MotionTelemetry = {
   has_video: 0,
   shake_count: 0,
@@ -30,6 +36,8 @@ const EMPTY_MOTION: MotionTelemetry = {
   horizontal_energy: 0,
   settle_deceleration: 0,
   final_impact_energy: 0,
+  active_start_ms: 0,
+  active_end_ms: 0,
 }
 
 interface MotionSample {
@@ -156,6 +164,8 @@ function computeMotionTelemetry(
     horizontal_energy: round2(horizontalEnergy),
     settle_deceleration: round2(settleDecel),
     final_impact_energy: round2(finalImpact),
+    active_start_ms: Math.max(0, Math.round(firstActive)),
+    active_end_ms: Math.max(0, Math.round(lastActive)),
   }
 }
 
@@ -165,6 +175,7 @@ export function MultimodalCapture({
   autoStopDefault = false,
 }: MultimodalCaptureProps) {
   const [useCamera, setUseCamera] = useState(true)
+  const [useRoi, setUseRoi] = useState(true)
   const [autoStop, setAutoStop] = useState(autoStopDefault)
   const [recording, setRecording] = useState(false)
   const [cameraActive, setCameraActive] = useState(false)
@@ -207,6 +218,8 @@ export function MultimodalCapture({
   const quietSinceRef = useRef<number | null>(null)
   const autoStopRef = useRef(autoStop)
   autoStopRef.current = autoStop
+  const useRoiRef = useRef(useRoi)
+  useRoiRef.current = useRoi
 
   useEffect(() => {
     if (!procCanvasRef.current) {
@@ -407,13 +420,13 @@ export function MultimodalCapture({
         const elapsed = now - recStartTimeRef.current
         const m = latestMotionEnergyRef.current
         const a = latestAudioLevelRef.current
-        if (m > 12 || a > 15) {
+        if (m > 10 || a > 12) {
           hadActivityRef.current = true
           quietSinceRef.current = null
-        } else if (elapsed > 600 && hadActivityRef.current && m < 6 && a < 8) {
+        } else if (elapsed > 450 && hadActivityRef.current && m < 6 && a < 8) {
           if (quietSinceRef.current === null) {
             quietSinceRef.current = now
-          } else if (now - quietSinceRef.current >= 900) {
+          } else if (now - quietSinceRef.current >= 800) {
             stopRecording()
           }
         } else {
@@ -452,12 +465,18 @@ export function MultimodalCapture({
           const activePixels: number[] = []
 
           if (prev) {
+            const x0 = useRoiRef.current ? ROI_X0 : 0
+            const x1 = useRoiRef.current ? ROI_X1 : PROC_W
+            const y0 = useRoiRef.current ? ROI_Y0 : 0
+            const y1 = useRoiRef.current ? ROI_Y1 : PROC_H
+            const area = Math.max(1, (x1 - x0) * (y1 - y0))
+
             let sumW = 0
             let sumX = 0
             let sumY = 0
             let diffTotal = 0
-            for (let y = 0; y < PROC_H; y++) {
-              for (let x = 0; x < PROC_W; x++) {
+            for (let y = y0; y < y1; y++) {
+              for (let x = x0; x < x1; x++) {
                 const i = y * PROC_W + x
                 const d = Math.abs(gray[i] - prev[i])
                 if (d > 18) {
@@ -470,8 +489,8 @@ export function MultimodalCapture({
               }
             }
 
-            // Normalize energy to roughly 0..100
-            energy = Math.min(100, (diffTotal / (PROC_W * PROC_H * 45)) * 100)
+            // Normalize energy to roughly 0..100 inside active region (ROI or full frame)
+            energy = Math.min(100, (diffTotal / (area * 45)) * 100)
             if (sumW > 0) {
               cx = sumX / sumW
               cy = sumY / sumW
@@ -537,8 +556,25 @@ export function MultimodalCapture({
                 const py = Math.floor(p / PROC_W) * sy
                 hCtx.fillRect(px, py, sx, sy)
               }
+              // ROI cup-targeting box overlay
+              if (useRoiRef.current) {
+                const rx = ROI_X0 * sx
+                const ry = ROI_Y0 * sy
+                const rw = (ROI_X1 - ROI_X0) * sx
+                const rh = (ROI_Y1 - ROI_Y0) * sy
+                hCtx.save()
+                hCtx.strokeStyle = 'rgba(16, 185, 129, 0.85)'
+                hCtx.lineWidth = 2
+                hCtx.setLineDash([6, 4])
+                hCtx.strokeRect(rx, ry, rw, rh)
+                hCtx.setLineDash([])
+                hCtx.fillStyle = 'rgba(16, 185, 129, 0.9)'
+                hCtx.font = 'bold 11px sans-serif'
+                hCtx.fillText('วางถ้วยในกรอบนี้', rx + 6, Math.max(14, ry - 6))
+                hCtx.restore()
+              }
               // Tracked centroid crosshair
-              if (activePixels.length > 8) {
+              if (activePixels.length > 6) {
                 const hx = cx * sx
                 const hy = cy * sy
                 hCtx.strokeStyle = '#fbbf24'
@@ -603,15 +639,28 @@ export function MultimodalCapture({
           </button>
         </div>
 
-        <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
-          <input
-            type="checkbox"
-            checked={autoStop}
-            onChange={(e) => setAutoStop(e.target.checked)}
-            className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
-          />
-          หยุดอัตโนมัติเมื่อวางถ้วย
-        </label>
+        <div className="flex flex-wrap items-center gap-3">
+          {useCamera && (
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300 select-none">
+              <input
+                type="checkbox"
+                checked={useRoi}
+                onChange={(e) => setUseRoi(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
+              />
+              กรอบเล็งถ้วย (ROI)
+            </label>
+          )}
+          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300 select-none">
+            <input
+              type="checkbox"
+              checked={autoStop}
+              onChange={(e) => setAutoStop(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
+            />
+            หยุดอัตโนมัติ
+          </label>
+        </div>
       </div>
 
       {/* Hidden source video (inline playback for iOS Safari) */}
