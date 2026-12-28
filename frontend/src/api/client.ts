@@ -400,6 +400,7 @@ export async function trainModel(options?: {
       use_augmentation: options?.useAugmentation ?? true,
       use_recency: options?.useRecency ?? true,
       engine: eng,
+      async_mode: true,
     }),
   })
   const payload = await handleResponse<TrainStatusResponse & Partial<TrainResult>>(res)

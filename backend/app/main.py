@@ -53,6 +53,7 @@ class TrainRequest(BaseModel):
     use_augmentation: bool = True
     use_recency: bool = True
     engine: str = "v5"
+    async_mode: bool = False
 
 
 _TRAIN_LOCK = threading.Lock()
@@ -335,7 +336,23 @@ def trigger_train(
     use_aug = True if body is None else body.use_augmentation
     use_rec = True if body is None else body.use_recency
     eng = "v5" if body is None else sanitize_engine(body.engine)
-    return _start_or_get_train_job(user, eng, use_aug, use_rec)
+    if body is not None and body.async_mode:
+        return _start_or_get_train_job(user, eng, use_aug, use_rec)
+    try:
+        if is_admin_user(user):
+            all_users = list_all_usernames()
+            if user not in all_users:
+                all_users = sorted({*all_users, user})
+            return train_models(
+                user,
+                pool_usernames=all_users,
+                use_augmentation=use_aug,
+                use_recency=use_rec,
+                engine=eng,
+            )
+        return train_models(user, use_augmentation=use_aug, use_recency=use_rec, engine=eng)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/train/status")
@@ -399,4 +416,7 @@ if FRONTEND_DIST.exists():
         target = FRONTEND_DIST / full_path
         if full_path and target.is_file():
             return FileResponse(str(target))
-        return FileResponse(str(FRONTEND_DIST / "index.html"))
+        return FileResponse(
+            str(FRONTEND_DIST / "index.html"),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )

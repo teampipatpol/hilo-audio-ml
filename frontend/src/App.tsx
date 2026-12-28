@@ -76,6 +76,11 @@ const USE_RECENCY_KEY = 'hilo_use_recency'
 const AUTO_TRAIN_KEY = 'hilo_auto_train_5'
 const ENGINE_KEY = 'hilo_engine_version'
 
+function formatPct(val: unknown): string {
+  const num = Number(val)
+  return Number.isFinite(num) ? `${(num * 100).toFixed(1)}%` : '-'
+}
+
 function loadStoredEngine(): EngineVersion {
   try {
     const v = localStorage.getItem(ENGINE_KEY)
@@ -375,9 +380,9 @@ export default function App() {
           }
         }).then(async (res) => {
           if (cancelled) return
-          const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy
+          const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy ?? '-'
           setStatusMsg(
-            `เทรน ${engine} สำเร็จ! ผู้ชนะ: ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)`,
+            `เทรน ${engine} สำเร็จ! ผู้ชนะ: ${strat} | CV: ${formatPct(res.hilo_cv_accuracy)} (เทียบฐาน v3: ${formatPct(res.baseline_cv_accuracy)})`,
           )
           await refresh(engine)
         })
@@ -575,7 +580,7 @@ export default function App() {
           setTrainStage(stage)
         },
       })
-      const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy
+      const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy ?? '-'
       const scopeText =
         res.scope === 'global'
           ? ` [Global รวม ${res.source_user_count ?? 1} บัญชี • ${res.num_samples} ตัวอย่าง]`
@@ -585,7 +590,7 @@ export default function App() {
           ? ` (ฝึก ${res.augmented_train_samples} คลิปรวม Augmentation)`
           : ''
       setStatusMsg(
-        `เทรน ${engine} สำเร็จ!${scopeText} ผู้ชนะ: ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)${augText}`,
+        `เทรน ${engine} สำเร็จ!${scopeText} ผู้ชนะ: ${strat} | CV: ${formatPct(res.hilo_cv_accuracy)} (เทียบฐาน v3: ${formatPct(res.baseline_cv_accuracy)})${augText}`,
       )
       await refresh(engine)
     } catch (err) {
