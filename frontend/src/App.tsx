@@ -9,7 +9,6 @@ import {
   Database,
   Dices,
   LogOut,
-  ScanEye,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -35,7 +34,6 @@ import {
 } from './api/client'
 import { AuthScreen } from './components/AuthScreen'
 import { type CapturedPayload, MultimodalCapture } from './components/MultimodalCapture'
-import { XRayOverlay } from './components/XRayOverlay'
 
 type Tab = 'collect' | 'train' | 'predict'
 
@@ -224,7 +222,6 @@ export default function App() {
   // Predict state
   const [predictPayload, setPredictPayload] = useState<CapturedPayload | null>(null)
   const [autoAnalyze, setAutoAnalyze] = useState(true)
-  const [xrayEnabled, setXrayEnabled] = useState(true)
   const [predicting, setPredicting] = useState(false)
   const [result, setResult] = useState<PredictResponse | null>(null)
   const [revealDice, setRevealDice] = useState<[number, number, number]>([2, 4, 5])
@@ -936,19 +933,7 @@ export default function App() {
           {equipmentBar}
           {prevRollBar}
 
-          <div className="flex flex-wrap items-center justify-end gap-4">
-            {isAdmin && (
-              <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-cyan-300 select-none">
-                <input
-                  type="checkbox"
-                  checked={xrayEnabled}
-                  onChange={(e) => setXrayEnabled(e.target.checked)}
-                  className="h-4 w-4 rounded border-cyan-600 bg-slate-950 accent-cyan-500"
-                />
-                <ScanEye className="h-3.5 w-3.5" />
-                โหมด X-Ray Overlay (Admin)
-              </label>
-            )}
+          <div className="flex items-center justify-end">
             <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
               <input
                 type="checkbox"
@@ -976,15 +961,6 @@ export default function App() {
 
           {result && (
             <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/85 p-5">
-              {/* Admin-only Simulated X-Ray Overlay */}
-              {isAdmin && xrayEnabled && (
-                <XRayOverlay
-                  snapshotDataUrl={predictPayload?.snapshotDataUrl ?? null}
-                  result={result}
-                  isGlobalModel={data?.model.scope === 'global'}
-                />
-              )}
-
               {/* Smart Recommendation Banner */}
               {result.recommendation && (
                 <div
