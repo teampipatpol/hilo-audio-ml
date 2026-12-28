@@ -1,4 +1,4 @@
-"""FastAPI server for Multimodal Hi-Lo Analyzer (v2)."""
+"""FastAPI server for Multimodal Hi-Lo Analyzer with per-user auth & isolation."""
 
 from __future__ import annotations
 
@@ -6,15 +6,17 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+from .auth import authenticate_user, register_user, verify_token
 from .ml import add_sample, delete_sample, get_model_status, load_metadata, predict_audio, train_models
 
-app = FastAPI(title="Hi-Lo Multimodal ML API", version="0.2.0")
+app = FastAPI(title="Hi-Lo Multimodal ML API", version="0.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,6 +25,21 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class AuthRequest(BaseModel):
+    username: str
+    password: str
+
+
+def get_current_user(authorization: str | None = Header(default=None)) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="กรุณาเข้าสู่ระบบก่อนใช้งาน")
+    token = authorization[len("Bearer ") :].strip()
+    try:
+        return verify_token(token)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
 
 
 def _parse_optional_json(raw: str) -> Any:
@@ -40,9 +57,30 @@ async def health():
     return {"status": "ok"}
 
 
+@app.post("/api/auth/register")
+def api_register(body: AuthRequest):
+    try:
+        return register_user(body.username, body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/auth/login")
+def api_login(body: AuthRequest):
+    try:
+        return authenticate_user(body.username, body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+
+@app.get("/api/auth/me")
+def api_me(user: str = Depends(get_current_user)):
+    return {"username": user}
+
+
 @app.get("/api/samples")
-def list_samples():
-    items = load_metadata()
+def list_samples(user: str = Depends(get_current_user)):
+    items = load_metadata(user)
     multimodal = sum(
         1
         for i in items
@@ -65,7 +103,7 @@ def list_samples():
             "accuracy": live_accuracy,
         },
     }
-    return {"summary": summary, "samples": list(reversed(items)), "model": get_model_status()}
+    return {"summary": summary, "samples": list(reversed(items)), "model": get_model_status(user)}
 
 
 @app.post("/api/samples")
@@ -78,6 +116,7 @@ async def create_sample(
     motion: str = Form(""),
     prev_dice: str = Form(""),
     predicted_hilo: str = Form(""),
+    user: str = Depends(get_current_user),
 ):
     raw = await audio.read()
     motion_obj = _parse_optional_json(motion)
@@ -86,6 +125,7 @@ async def create_sample(
     try:
         record = await run_in_threadpool(
             add_sample,
+            user,
             raw,
             audio.filename or "sample.wav",
             [die1, die2, die3],
@@ -100,17 +140,17 @@ async def create_sample(
 
 
 @app.delete("/api/samples/{sample_id}")
-def remove_sample(sample_id: str):
-    ok = delete_sample(sample_id)
+def remove_sample(sample_id: str, user: str = Depends(get_current_user)):
+    ok = delete_sample(user, sample_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Sample not found")
     return {"deleted": sample_id}
 
 
 @app.post("/api/train")
-def trigger_train():
+def trigger_train(user: str = Depends(get_current_user)):
     try:
-        return train_models()
+        return train_models(user)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -120,6 +160,7 @@ async def run_predict(
     audio: UploadFile = File(...),
     motion: str = Form(""),
     prev_dice: str = Form(""),
+    user: str = Depends(get_current_user),
 ):
     raw = await audio.read()
     motion_obj = _parse_optional_json(motion)
@@ -127,6 +168,7 @@ async def run_predict(
     try:
         return await run_in_threadpool(
             predict_audio,
+            user,
             raw,
             audio.filename or "predict.wav",
             motion_obj if isinstance(motion_obj, dict) else None,

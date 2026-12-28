@@ -1,3 +1,8 @@
+export interface AuthSession {
+  token: string
+  username: string
+}
+
 export interface MotionTelemetry {
   has_video: number
   shake_count: number
@@ -88,16 +93,85 @@ export interface PredictResponse {
   audio_diagnostics: AudioDiagnostics
 }
 
-async function handleResponse<T>(res: Response): Promise<T> {
+const AUTH_TOKEN_KEY = 'hilo_auth_token'
+const AUTH_USER_KEY = 'hilo_auth_user'
+let unauthorizedListener: (() => void) | null = null
+
+export function getStoredAuth(): AuthSession | null {
+  try {
+    const token = localStorage.getItem(AUTH_TOKEN_KEY)
+    const username = localStorage.getItem(AUTH_USER_KEY)
+    if (token && username) return { token, username }
+  } catch {
+    // ignore storage errors
+  }
+  return null
+}
+
+export function saveAuth(session: AuthSession): void {
+  try {
+    localStorage.setItem(AUTH_TOKEN_KEY, session.token)
+    localStorage.setItem(AUTH_USER_KEY, session.username)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAuth(): void {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_KEY)
+    localStorage.removeItem(AUTH_USER_KEY)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function onUnauthorized(cb: (() => void) | null): void {
+  unauthorizedListener = cb
+}
+
+function authHeaders(): Record<string, string> {
+  const session = getStoredAuth()
+  return session ? { Authorization: `Bearer ${session.token}` } : {}
+}
+
+async function handleResponse<T>(res: Response, skipAuthLogout = false): Promise<T> {
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
+    if (res.status === 401 && !skipAuthLogout) {
+      clearAuth()
+      unauthorizedListener?.()
+    }
     throw new Error(body.detail || `Request failed (${res.status})`)
   }
   return res.json()
 }
 
+export async function registerUser(username: string, password: string): Promise<AuthSession> {
+  const res = await fetch('/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+  return handleResponse<AuthSession>(res, true)
+}
+
+export async function loginUser(username: string, password: string): Promise<AuthSession> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+  return handleResponse<AuthSession>(res, true)
+}
+
+export async function fetchMe(): Promise<{ username: string }> {
+  const res = await fetch('/api/auth/me', { headers: authHeaders() })
+  return handleResponse<{ username: string }>(res)
+}
+
 export async function fetchSamples(): Promise<SamplesResponse> {
-  const res = await fetch('/api/samples')
+  const res = await fetch('/api/samples', { headers: authHeaders() })
   return handleResponse<SamplesResponse>(res)
 }
 
@@ -126,12 +200,19 @@ export async function uploadSample(
   if (options?.predictedHilo) {
     form.append('predicted_hilo', options.predictedHilo)
   }
-  const res = await fetch('/api/samples', { method: 'POST', body: form })
+  const res = await fetch('/api/samples', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: form,
+  })
   return handleResponse<SampleRecord>(res)
 }
 
 export async function deleteSample(id: string): Promise<void> {
-  const res = await fetch(`/api/samples/${id}`, { method: 'DELETE' })
+  const res = await fetch(`/api/samples/${id}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  })
   await handleResponse(res)
 }
 
@@ -143,7 +224,10 @@ export async function trainModel(): Promise<{
   hilo_cv_accuracy: number
   trained_at: string
 }> {
-  const res = await fetch('/api/train', { method: 'POST' })
+  const res = await fetch('/api/train', {
+    method: 'POST',
+    headers: authHeaders(),
+  })
   return handleResponse(res)
 }
 
@@ -162,6 +246,10 @@ export async function predictAudio(
   if (options?.prevDice) {
     form.append('prev_dice', JSON.stringify(options.prevDice))
   }
-  const res = await fetch('/api/predict', { method: 'POST', body: form })
+  const res = await fetch('/api/predict', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: form,
+  })
   return handleResponse<PredictResponse>(res)
 }

@@ -7,19 +7,27 @@ import {
   CheckCircle2,
   Database,
   Dices,
+  LogOut,
   Sparkles,
   Trash2,
+  User,
   XCircle,
 } from 'lucide-react'
 import {
+  type AuthSession,
+  clearAuth,
   deleteSample,
+  fetchMe,
   fetchSamples,
+  getStoredAuth,
+  onUnauthorized,
   predictAudio,
   type PredictResponse,
   type SamplesResponse,
   trainModel,
   uploadSample,
 } from './api/client'
+import { AuthScreen } from './components/AuthScreen'
 import { type CapturedPayload, MultimodalCapture } from './components/MultimodalCapture'
 
 type Tab = 'collect' | 'train' | 'predict'
@@ -85,6 +93,8 @@ function DicePicker({ value, onChange, title = 'ระบุผลลูกเ�
 }
 
 export default function App() {
+  const [auth, setAuth] = useState<AuthSession | null>(() => getStoredAuth())
+  const [checkingAuth, setCheckingAuth] = useState<boolean>(() => Boolean(getStoredAuth()))
   const [tab, setTab] = useState<Tab>('predict')
   const [data, setData] = useState<SamplesResponse | null>(null)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
@@ -113,7 +123,21 @@ export default function App() {
   const [savingReveal, setSavingReveal] = useState(false)
   const [lastFeedback, setLastFeedback] = useState<{ correct: boolean; summary: string } | null>(null)
 
+  const handleLogout = () => {
+    clearAuth()
+    setAuth(null)
+    setData(null)
+    setResult(null)
+    setCollectPayload(null)
+    setPredictPayload(null)
+    setStatusMsg(null)
+    setErrorMsg(null)
+    setLastFeedback(null)
+    prevInitRef.current = false
+  }
+
   const refresh = async () => {
+    if (!getStoredAuth()) return
     try {
       const res = await fetchSamples()
       setData(res)
@@ -132,8 +156,28 @@ export default function App() {
   }
 
   useEffect(() => {
-    refresh()
+    onUnauthorized(() => handleLogout())
+    if (auth) {
+      fetchMe()
+        .then(() => {
+          setCheckingAuth(false)
+        })
+        .catch(() => {
+          setCheckingAuth(false)
+        })
+    } else {
+      setCheckingAuth(false)
+    }
+    return () => onUnauthorized(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (auth && !checkingAuth) {
+      void refresh()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth, checkingAuth])
 
   const runPredict = async (payload: CapturedPayload) => {
     setPredicting(true)
@@ -278,6 +322,27 @@ export default function App() {
     </div>
   )
 
+  if (checkingAuth) {
+    return (
+      <div className="flex min-h-screen items-center justify-center text-sm text-slate-400">
+        กำลังตรวจสอบบัญชี...
+      </div>
+    )
+  }
+
+  if (!auth) {
+    return (
+      <AuthScreen
+        onAuthenticated={(session) => {
+          prevInitRef.current = false
+          setStatusMsg(null)
+          setErrorMsg(null)
+          setAuth(session)
+        }}
+      />
+    )
+  }
+
   return (
     <div className="mx-auto max-w-3xl px-4 py-6 pb-16">
       <header className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
@@ -289,23 +354,38 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-bold text-white">Hi-Lo Multimodal ML</h1>
               <span className="rounded-md bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-bold text-indigo-300 border border-indigo-500/30">
-                v2
+                v3
               </span>
             </div>
             <p className="text-xs text-slate-400">กล้องจับการเขย่า + เสียงแยกช่วงเวลา + บริบทรอบก่อน</p>
           </div>
         </div>
-        <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs">
-          โมเดล:{' '}
-          {data?.model.needs_retrain ? (
-            <span className="font-semibold text-amber-400">ต้องเทรนใหม่ (v2)</span>
-          ) : data?.model.ready ? (
-            <span className="font-semibold text-emerald-400">
-              พร้อมใช้ ({data.model.num_samples} ตัวอย่าง)
-            </span>
-          ) : (
-            <span className="text-amber-400">ยังไม่เทรน</span>
-          )}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs">
+            โมเดล:{' '}
+            {data?.model.needs_retrain ? (
+              <span className="font-semibold text-amber-400">ต้องเทรนใหม่</span>
+            ) : data?.model.ready ? (
+              <span className="font-semibold text-emerald-400">
+                พร้อมใช้ ({data.model.num_samples} ตัวอย่าง)
+              </span>
+            ) : (
+              <span className="text-amber-400">ยังไม่เทรน</span>
+            )}
+          </div>
+          <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200">
+            <User className="h-3.5 w-3.5 text-emerald-400" />
+            <span>@{auth.username}</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-white"
+            title="ออกจากระบบ"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            ออก
+          </button>
         </div>
       </header>
 

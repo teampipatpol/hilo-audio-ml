@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,16 +38,32 @@ MOTION_KEYS = [
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
-SAMPLES_DIR = DATA_DIR / "samples"
-META_PATH = DATA_DIR / "metadata.json"
 MODELS_DIR = BASE_DIR / "models"
-MODEL_PATH = MODELS_DIR / "hilo_model.joblib"
-MODEL_META_PATH = MODELS_DIR / "model_status.json"
 
-_MODEL_CACHE: dict[str, Any] = {"mtime": None, "bundle": None}
-
-SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+_USER_ID_RE = re.compile(r"^[a-z0-9_-]{3,24}$")
+_MAX_CACHED_MODELS = 5
+_MODEL_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _user_paths(user_id: str) -> dict[str, Path]:
+    if not isinstance(user_id, str) or not _USER_ID_RE.fullmatch(user_id):
+        raise ValueError("Invalid user identifier")
+    user_data_dir = DATA_DIR / "users" / user_id
+    samples_dir = user_data_dir / "samples"
+    user_model_dir = MODELS_DIR / "users" / user_id
+    samples_dir.mkdir(parents=True, exist_ok=True)
+    user_model_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "data_dir": user_data_dir,
+        "samples_dir": samples_dir,
+        "meta_path": user_data_dir / "metadata.json",
+        "model_dir": user_model_dir,
+        "model_path": user_model_dir / "hilo_model.joblib",
+        "model_meta_path": user_model_dir / "model_status.json",
+    }
 
 
 def derive_outcome(dice: list[int]) -> str:
@@ -221,27 +238,41 @@ def _make_soft_voting_ensemble() -> VotingClassifier:
     )
 
 
-def _load_model_bundle() -> dict[str, Any]:
-    mtime = MODEL_PATH.stat().st_mtime
-    if _MODEL_CACHE["bundle"] is not None and _MODEL_CACHE["mtime"] == mtime:
-        return _MODEL_CACHE["bundle"]
-    bundle = joblib.load(MODEL_PATH)
-    _MODEL_CACHE["mtime"] = mtime
-    _MODEL_CACHE["bundle"] = bundle
+def _set_cached_model(user_id: str, mtime: float, bundle: dict[str, Any]) -> None:
+    if user_id in _MODEL_CACHE:
+        _MODEL_CACHE.pop(user_id)
+    elif len(_MODEL_CACHE) >= _MAX_CACHED_MODELS:
+        oldest_key = next(iter(_MODEL_CACHE))
+        _MODEL_CACHE.pop(oldest_key, None)
+    _MODEL_CACHE[user_id] = {"mtime": mtime, "bundle": bundle}
+
+
+def _load_model_bundle(user_id: str) -> dict[str, Any]:
+    paths = _user_paths(user_id)
+    model_path = paths["model_path"]
+    mtime = model_path.stat().st_mtime
+    cached = _MODEL_CACHE.get(user_id)
+    if cached is not None and cached["mtime"] == mtime:
+        return cached["bundle"]
+    bundle = joblib.load(model_path)
+    _set_cached_model(user_id, mtime, bundle)
     return bundle
 
 
-def load_metadata() -> list[dict[str, Any]]:
-    if not META_PATH.exists():
+def load_metadata(user_id: str) -> list[dict[str, Any]]:
+    meta_path = _user_paths(user_id)["meta_path"]
+    if not meta_path.exists():
         return []
-    return json.loads(META_PATH.read_text(encoding="utf-8"))
+    return json.loads(meta_path.read_text(encoding="utf-8"))
 
 
-def save_metadata(items: list[dict[str, Any]]) -> None:
-    META_PATH.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+def save_metadata(user_id: str, items: list[dict[str, Any]]) -> None:
+    meta_path = _user_paths(user_id)["meta_path"]
+    meta_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def add_sample(
+    user_id: str,
     raw_bytes: bytes,
     filename: str,
     dice: list[int],
@@ -250,12 +281,13 @@ def add_sample(
     prev_dice: list[int] | None = None,
     predicted_hilo: str | None = None,
 ) -> dict[str, Any]:
+    paths = _user_paths(user_id)
     outcome = derive_outcome(dice)
     hilo_binary = derive_hilo_binary(dice)
     wav_bytes = convert_to_wav_16k(raw_bytes, filename=filename)
 
     sample_id = uuid.uuid4().hex[:12]
-    wav_file = SAMPLES_DIR / f"{sample_id}.wav"
+    wav_file = paths["samples_dir"] / f"{sample_id}.wav"
     wav_file.write_bytes(wav_bytes)
 
     clean_motion = sanitize_motion(motion)
@@ -277,31 +309,29 @@ def add_sample(
         "file": str(wav_file.name),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    items = load_metadata()
+    items = load_metadata(user_id)
     items.append(record)
-    save_metadata(items)
+    save_metadata(user_id, items)
     return record
 
 
-def delete_sample(sample_id: str) -> bool:
-    items = load_metadata()
+def delete_sample(user_id: str, sample_id: str) -> bool:
+    paths = _user_paths(user_id)
+    items = load_metadata(user_id)
     new_items = [it for it in items if it["id"] != sample_id]
     if len(new_items) == len(items):
         return False
-    wav_file = SAMPLES_DIR / f"{sample_id}.wav"
+    wav_file = paths["samples_dir"] / f"{sample_id}.wav"
     if wav_file.exists():
         wav_file.unlink()
-    save_metadata(new_items)
+    save_metadata(user_id, new_items)
     return True
 
 
-def train_models() -> dict[str, Any]:
-    """Train multimodal v2 ensemble models:
-    1) High/Low binary soft-voting ensemble (RF + ExtraTrees + LogisticRegression)
-    2) Detailed outcome classifier (low / high / eleven / triple)
-    3) Per-face (1..6) multi-label ExtraTrees classifier
-    """
-    items = load_metadata()
+def train_models(user_id: str) -> dict[str, Any]:
+    """Train multimodal ensemble models isolated for a specific user."""
+    paths = _user_paths(user_id)
+    items = load_metadata(user_id)
     if len(items) < 6:
         raise ValueError("ต้องมีข้อมูลเสียงอย่างน้อย 6 ตัวอย่างก่อนเริ่มเทรนโมเดลครับ")
 
@@ -312,7 +342,7 @@ def train_models() -> dict[str, Any]:
     multimodal_count = 0
 
     for it in items:
-        wav_path = SAMPLES_DIR / it["file"]
+        wav_path = paths["samples_dir"] / it["file"]
         if not wav_path.exists():
             continue
         audio_feats = extract_features(wav_path)
@@ -392,9 +422,8 @@ def train_models() -> dict[str, Any]:
         "multimodal_samples": multimodal_count,
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
     }
-    joblib.dump(bundle, MODEL_PATH)
-    _MODEL_CACHE["mtime"] = MODEL_PATH.stat().st_mtime
-    _MODEL_CACHE["bundle"] = bundle
+    joblib.dump(bundle, paths["model_path"])
+    _set_cached_model(user_id, paths["model_path"].stat().st_mtime, bundle)
 
     status_payload = {
         "ready": True,
@@ -404,7 +433,7 @@ def train_models() -> dict[str, Any]:
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
         "trained_at": bundle["trained_at"],
     }
-    MODEL_META_PATH.write_text(json.dumps(status_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    paths["model_meta_path"].write_text(json.dumps(status_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
         "status": "trained",
@@ -416,8 +445,9 @@ def train_models() -> dict[str, Any]:
     }
 
 
-def get_model_status() -> dict[str, Any]:
-    if not MODEL_PATH.exists():
+def get_model_status(user_id: str) -> dict[str, Any]:
+    paths = _user_paths(user_id)
+    if not paths["model_path"].exists():
         return {
             "ready": False,
             "num_samples": 0,
@@ -427,9 +457,9 @@ def get_model_status() -> dict[str, Any]:
             "feature_version": None,
             "needs_retrain": False,
         }
-    if MODEL_META_PATH.exists():
+    if paths["model_meta_path"].exists():
         try:
-            meta = json.loads(MODEL_META_PATH.read_text(encoding="utf-8"))
+            meta = json.loads(paths["model_meta_path"].read_text(encoding="utf-8"))
             version = meta.get("feature_version")
             return {
                 "ready": True,
@@ -442,7 +472,6 @@ def get_model_status() -> dict[str, Any]:
             }
         except Exception:
             pass
-    # Older joblib exists without model_status.json: mark needs_retrain without unpickling on disk
     return {
         "ready": True,
         "num_samples": 0,
@@ -455,20 +484,22 @@ def get_model_status() -> dict[str, Any]:
 
 
 def predict_audio(
+    user_id: str,
     raw_bytes: bytes,
     filename: str = "predict.wav",
     motion: dict[str, Any] | None = None,
     prev_dice: list[int] | None = None,
 ) -> dict[str, Any]:
-    if not MODEL_PATH.exists():
+    paths = _user_paths(user_id)
+    if not paths["model_path"].exists():
         raise ValueError("ยังไม่มีโมเดล กรุณาเก็บข้อมูลเสียงและกด Train Model ก่อนครับ")
 
-    bundle = _load_model_bundle()
+    bundle = _load_model_bundle(user_id)
     if bundle.get("feature_version") != FEATURE_VERSION:
         raise ValueError("อัปเกรดระบบวิเคราะห์แบบใหม่แล้ว กรุณากด Train Model ใหม่อีกครั้งครับ")
 
     wav_bytes = convert_to_wav_16k(raw_bytes, filename=filename)
-    tmp_path = MODELS_DIR / f"_tmp_{uuid.uuid4().hex[:8]}.wav"
+    tmp_path = paths["model_dir"] / f"_tmp_{uuid.uuid4().hex[:8]}.wav"
     try:
         tmp_path.write_bytes(wav_bytes)
         audio_feats, audio_diag = extract_features_and_diagnostics(tmp_path)
