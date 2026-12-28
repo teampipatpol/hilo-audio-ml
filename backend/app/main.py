@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
+
+for _env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_key, "1")
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -46,6 +53,110 @@ class TrainRequest(BaseModel):
     use_augmentation: bool = True
     use_recency: bool = True
     engine: str = "v5"
+
+
+_TRAIN_LOCK = threading.Lock()
+_TRAIN_JOBS: dict[str, dict[str, Any]] = {}
+_TRAIN_STALE_SECONDS = 600
+
+
+def _public_job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": job.get("status", "idle"),
+        "job_id": job.get("job_id"),
+        "engine": job.get("engine", "v5"),
+        "progress": int(job.get("progress", 0)),
+        "stage": str(job.get("stage", "")),
+        "result": job.get("result"),
+        "error": job.get("error"),
+    }
+
+
+def _run_train_worker(
+    key: str,
+    job_id: str,
+    user: str,
+    eng: str,
+    use_aug: bool,
+    use_rec: bool,
+) -> None:
+    def _progress_cb(pct: int, stage: str) -> None:
+        with _TRAIN_LOCK:
+            cur = _TRAIN_JOBS.get(key)
+            if cur is not None and cur.get("job_id") == job_id and cur.get("status") == "running":
+                cur["progress"] = max(0, min(99, int(pct)))
+                cur["stage"] = str(stage)
+
+    try:
+        if is_admin_user(user):
+            all_users = list_all_usernames()
+            if user not in all_users:
+                all_users = sorted({*all_users, user})
+            res = train_models(
+                user,
+                pool_usernames=all_users,
+                use_augmentation=use_aug,
+                use_recency=use_rec,
+                engine=eng,
+                progress_cb=_progress_cb,
+            )
+        else:
+            res = train_models(
+                user,
+                use_augmentation=use_aug,
+                use_recency=use_rec,
+                engine=eng,
+                progress_cb=_progress_cb,
+            )
+        with _TRAIN_LOCK:
+            cur = _TRAIN_JOBS.get(key)
+            if cur is not None and cur.get("job_id") == job_id:
+                cur["status"] = "trained"
+                cur["progress"] = 100
+                cur["stage"] = "เทรนเสร็จสมบูรณ์"
+                cur["result"] = res
+                cur["error"] = None
+    except Exception as exc:
+        with _TRAIN_LOCK:
+            cur = _TRAIN_JOBS.get(key)
+            if cur is not None and cur.get("job_id") == job_id:
+                cur["status"] = "error"
+                cur["progress"] = 0
+                cur["stage"] = "เทรนไม่สำเร็จ"
+                cur["error"] = str(exc)
+
+
+def _start_or_get_train_job(user: str, eng: str, use_aug: bool, use_rec: bool) -> dict[str, Any]:
+    key = f"{user}:{eng}"
+    now = time.time()
+    with _TRAIN_LOCK:
+        existing = _TRAIN_JOBS.get(key)
+        if (
+            existing is not None
+            and existing.get("status") == "running"
+            and (now - float(existing.get("started_at", 0.0))) < _TRAIN_STALE_SECONDS
+        ):
+            return _public_job_snapshot(existing)
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            "status": "running",
+            "job_id": job_id,
+            "engine": eng,
+            "progress": 2,
+            "stage": "กำลังเริ่มเทรนโมเดล...",
+            "started_at": now,
+            "result": None,
+            "error": None,
+        }
+        _TRAIN_JOBS[key] = job
+        snapshot = _public_job_snapshot(job)
+    worker = threading.Thread(
+        target=_run_train_worker,
+        args=(key, job_id, user, eng, use_aug, use_rec),
+        daemon=True,
+    )
+    worker.start()
+    return snapshot
 
 
 def get_current_user(authorization: str | None = Header(default=None)) -> str:
@@ -224,21 +335,21 @@ def trigger_train(
     use_aug = True if body is None else body.use_augmentation
     use_rec = True if body is None else body.use_recency
     eng = "v5" if body is None else sanitize_engine(body.engine)
-    try:
-        if is_admin_user(user):
-            all_users = list_all_usernames()
-            if user not in all_users:
-                all_users = sorted({*all_users, user})
-            return train_models(
-                user,
-                pool_usernames=all_users,
-                use_augmentation=use_aug,
-                use_recency=use_rec,
-                engine=eng,
-            )
-        return train_models(user, use_augmentation=use_aug, use_recency=use_rec, engine=eng)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _start_or_get_train_job(user, eng, use_aug, use_rec)
+
+
+@app.get("/api/train/status")
+def get_train_status(
+    engine: str = "v5",
+    user: str = Depends(get_current_user),
+):
+    eng = sanitize_engine(engine)
+    key = f"{user}:{eng}"
+    with _TRAIN_LOCK:
+        job = _TRAIN_JOBS.get(key)
+        if job is None:
+            return {"status": "idle", "engine": eng, "progress": 0, "stage": ""}
+        return _public_job_snapshot(job)
 
 
 @app.post("/api/predict")

@@ -7,6 +7,7 @@ import math
 import re
 import uuid
 import warnings
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -300,11 +301,59 @@ def _extract_active_window(motion: dict[str, Any] | None) -> tuple[float, float]
 
 
 def _safe_f_classif(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    with np.errstate(divide="ignore", invalid="ignore"):
-        scores, pvals = f_classif(X, y)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            scores, pvals = f_classif(X, y)
     scores = np.nan_to_num(scores, nan=0.0, posinf=0.0, neginf=0.0)
     pvals = np.nan_to_num(pvals, nan=1.0, posinf=1.0, neginf=1.0)
     return scores, pvals
+
+
+def _load_or_extract_audio_features(
+    samples_dir: Path,
+    sample_id: str,
+    wav_path: Path,
+    active_window_ms: tuple[float, float] | None,
+    plate_type: str,
+    n_aug: int,
+    seed: int,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Load cached per-sample acoustic features from local ephemeral disk or extract and save."""
+    if active_window_ms is not None:
+        win_tag = f"{int(round(active_window_ms[0]))}_{int(round(active_window_ms[1]))}"
+    else:
+        win_tag = "none"
+    cache_path = samples_dir / f"{sample_id}.feat_v{FEATURE_VERSION}_{plate_type}_{win_tag}_a{n_aug}.npz"
+    if cache_path.exists():
+        try:
+            with np.load(cache_path) as data:
+                base = data["base"].astype(np.float32)
+                augs_arr = data["augs"].astype(np.float32)
+                if base.ndim == 1 and augs_arr.ndim == 2 and augs_arr.shape[0] == n_aug:
+                    return base, [augs_arr[i] for i in range(n_aug)]
+        except Exception:
+            try:
+                cache_path.unlink()
+            except Exception:
+                pass
+    base_audio, aug_audios = extract_features_with_augmentations(
+        wav_path,
+        active_window_ms=active_window_ms,
+        plate_type=plate_type,
+        n_aug=n_aug,
+        seed=seed,
+    )
+    try:
+        augs_to_save = (
+            np.stack(aug_audios).astype(np.float32)
+            if aug_audios
+            else np.empty((0, base_audio.shape[0]), dtype=np.float32)
+        )
+        np.savez(cache_path, base=base_audio.astype(np.float32), augs=augs_to_save)
+    except Exception:
+        pass
+    return base_audio, aug_audios
 
 
 def sanitize_orientation(
@@ -518,11 +567,11 @@ def summarize_shake_profile(
     }
 
 
-def _make_soft_voting_ensemble(lr_c: float = 0.5) -> VotingClassifier:
+def _make_soft_voting_ensemble(lr_c: float = 0.5, n_trees: int = 90) -> VotingClassifier:
     return VotingClassifier(
         estimators=[
-            ("rf", RandomForestClassifier(n_estimators=90, random_state=42, class_weight="balanced", n_jobs=1)),
-            ("et", ExtraTreesClassifier(n_estimators=90, random_state=42, class_weight="balanced", n_jobs=1)),
+            ("rf", RandomForestClassifier(n_estimators=n_trees, random_state=42, class_weight="balanced", n_jobs=1)),
+            ("et", ExtraTreesClassifier(n_estimators=n_trees, random_state=42, class_weight="balanced", n_jobs=1)),
             ("lr", LogisticRegression(max_iter=1000, C=lr_c, class_weight="balanced", random_state=42)),
         ],
         voting="soft",
@@ -688,6 +737,11 @@ def delete_sample(user_id: str, sample_id: str) -> bool:
     wav_file = paths["samples_dir"] / f"{sample_id}.wav"
     if wav_file.exists():
         wav_file.unlink()
+    for cache_file in paths["samples_dir"].glob(f"{sample_id}.feat_*.npz"):
+        try:
+            cache_file.unlink()
+        except Exception:
+            pass
     delete_object(f"{_remote_prefix(user_id)}/samples/{sample_id}.wav")
     save_metadata(user_id, new_items)
     return True
@@ -699,17 +753,26 @@ def train_models(
     use_augmentation: bool = True,
     use_recency: bool = True,
     engine: str = "v5",
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Train multimodal ensemble models for the selected engine slot ("v5" or locked "v4.2").
 
     - "v5": Stage-2 Brain (full/selected/hgb/mlp/pca + optional augmentation & recency)
     - "v4.2": Strictly locked formula (full/selected/pca only, NO augmentation/recency/MLP/HGB)
     """
+    def _report(pct: int, stage: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(pct, stage)
+            except Exception:
+                pass
+
     eng = sanitize_engine(engine)
     if eng == "v4.2":
         use_augmentation = False
         use_recency = False
 
+    _report(5, "กำลังโหลดข้อมูลเสียง...")
     model_path, model_meta_path, remote_model, remote_meta = _engine_model_paths(user_id, eng)
     is_global = bool(pool_usernames)
     if is_global and pool_usernames is not None:
@@ -722,7 +785,7 @@ def train_models(
     if len(items) < 6:
         raise ValueError("ต้องมีข้อมูลเสียงอย่างน้อย 6 ตัวอย่างก่อนเริ่มเทรนโมเดลครับ")
 
-    n_aug = 0 if not use_augmentation else (1 if len(items) > 150 else 2)
+    n_aug = 0 if not use_augmentation else 1
 
     X_list: list[np.ndarray] = []
     X_aug_groups: list[list[np.ndarray]] = []
@@ -734,7 +797,11 @@ def train_models(
     source_users_set: set[str] = set()
 
     audio_dim = 0
+    total_items = len(items)
     for idx, it in enumerate(items):
+        if idx == 0 or (idx + 1) % 3 == 0 or idx + 1 == total_items:
+            pct = 8 + int(20 * (idx + 1) / max(total_items, 1))
+            _report(pct, f"กำลังวิเคราะห์ไฟล์เสียง ({idx + 1}/{total_items})...")
         owner = str(it.get("owner") or user_id)
         try:
             owner_paths = _user_paths(owner)
@@ -745,7 +812,10 @@ def train_models(
             motion = it.get("motion")
             prev_dice = it.get("prev_dice")
             d_type, p_type = sanitize_equipment(it.get("dice_type"), it.get("plate_type"))
-            base_audio, aug_audios = extract_features_with_augmentations(
+            sample_id = str(it.get("id") or Path(str(it["file"])).stem)
+            base_audio, aug_audios = _load_or_extract_audio_features(
+                owner_paths["samples_dir"],
+                sample_id,
                 wav_path,
                 active_window_ms=_extract_active_window(motion),
                 plate_type=p_type,
@@ -802,7 +872,7 @@ def train_models(
     min_class_count = min(y_hilo.count("low"), y_hilo.count("high"))
     cv_splitter = None
     if min_class_count >= 3:
-        n_splits = min(5, min_class_count)
+        n_splits = min(3, min_class_count)
         cv_splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
         min_train_fold = n_samples - math.ceil(n_samples / n_splits)
     else:
@@ -820,12 +890,16 @@ def train_models(
                     ws.append(float(0.65 * sample_w[int(i)]))
         return np.vstack(xs), np.array(ys), np.array(ws, dtype=np.float32)
 
-    def _make_candidate(name: str) -> Pipeline:
+    def _make_candidate(name: str, cv_mode: bool = False) -> Pipeline:
+        n_trees = 45 if cv_mode else 90
+        hgb_iters = 50 if cv_mode else 100
+        mlp_hidden = (48, 24) if cv_mode else (64, 32)
+        mlp_iters = 180 if cv_mode else 300
         if name == "full_ensemble":
             return Pipeline(
                 [
                     ("scaler", StandardScaler()),
-                    ("clf", _make_soft_voting_ensemble(lr_c=0.5)),
+                    ("clf", _make_soft_voting_ensemble(lr_c=0.5, n_trees=n_trees)),
                 ]
             )
         if name == "selected_ensemble":
@@ -833,7 +907,7 @@ def train_models(
                 [
                     ("scaler", StandardScaler()),
                     ("select", SelectKBest(score_func=_safe_f_classif, k=k_best)),
-                    ("clf", _make_soft_voting_ensemble(lr_c=0.3)),
+                    ("clf", _make_soft_voting_ensemble(lr_c=0.3, n_trees=n_trees)),
                 ]
             )
         if name == "hgb_ensemble":
@@ -849,7 +923,7 @@ def train_models(
                                 (
                                     "hgb",
                                     HistGradientBoostingClassifier(
-                                        max_iter=100,
+                                        max_iter=hgb_iters,
                                         max_depth=4,
                                         learning_rate=0.06,
                                         min_samples_leaf=leaf,
@@ -861,7 +935,7 @@ def train_models(
                                 (
                                     "et",
                                     ExtraTreesClassifier(
-                                        n_estimators=90,
+                                        n_estimators=n_trees,
                                         random_state=42,
                                         class_weight="balanced",
                                         n_jobs=1,
@@ -890,10 +964,10 @@ def train_models(
                     (
                         "clf",
                         MLPClassifier(
-                            hidden_layer_sizes=(64, 32),
+                            hidden_layer_sizes=mlp_hidden,
                             activation="relu",
                             alpha=0.02,
-                            max_iter=350,
+                            max_iter=mlp_iters,
                             early_stopping=False,
                             random_state=42,
                         ),
@@ -909,7 +983,7 @@ def train_models(
                     "clf",
                     VotingClassifier(
                         estimators=[
-                            ("et", ExtraTreesClassifier(n_estimators=90, random_state=42, class_weight="balanced", n_jobs=1)),
+                            ("et", ExtraTreesClassifier(n_estimators=n_trees, random_state=42, class_weight="balanced", n_jobs=1)),
                             ("lr", LogisticRegression(max_iter=1000, C=0.3, class_weight="balanced", random_state=42)),
                         ],
                         voting="soft",
@@ -958,12 +1032,14 @@ def train_models(
 
     # Leak-free Cross-Validation Leaderboard (val_idx strictly uses ORIGINAL un-augmented audio)
     candidate_scores: dict[str, float] = {}
-    for name in candidate_names:
+    n_cands = max(len(candidate_names), 1)
+    for c_idx, name in enumerate(candidate_names):
+        _report(32 + int(38 * c_idx / n_cands), f"กำลังแข่งโมเดล {name}...")
         is_baseline = name == "full_ensemble"
         if cv_splitter is not None:
             fold_accs: list[float] = []
             for train_idx, val_idx in cv_splitter.split(X, y_arr):
-                pipe = _make_candidate(name)
+                pipe = _make_candidate(name, cv_mode=True)
                 if is_baseline:
                     pipe.fit(X[train_idx], y_arr[train_idx])
                 else:
@@ -973,7 +1049,7 @@ def train_models(
             candidate_scores[name] = float(np.mean(fold_accs))
         else:
             all_idx = np.arange(n_samples)
-            pipe = _make_candidate(name)
+            pipe = _make_candidate(name, cv_mode=True)
             if is_baseline:
                 pipe.fit(X, y_arr)
             else:
@@ -995,8 +1071,9 @@ def train_models(
                 best_score = non_base[alt_best]
 
     # Fit winning High/Low model on full dataset
+    _report(75, "กำลังฝึกโมเดลหลักที่ชนะ (สูง/ต่ำ)...")
     all_idx = np.arange(n_samples)
-    hilo_pipe = _make_candidate(best_strategy)
+    hilo_pipe = _make_candidate(best_strategy, cv_mode=False)
     if best_strategy == "full_ensemble":
         hilo_pipe.fit(X, y_arr)
         augmented_train_samples = n_samples
@@ -1063,6 +1140,7 @@ def train_models(
         outcome_pipe.fit(X, y_outcome)
 
     # 3. Per-face (1..6) multi-label classifier
+    _report(85, "กำลังฝึกโมเดลทำนายหน้าลูกเต๋า 1-6...")
     if eng == "v5":
         face_xs: list[np.ndarray] = [X]
         face_ys: list[np.ndarray] = [Y_faces]
@@ -1085,8 +1163,7 @@ def train_models(
                     OneVsRestClassifier(
                         VotingClassifier(
                             estimators=[
-                                ("et", ExtraTreesClassifier(n_estimators=80, random_state=42, class_weight="balanced", n_jobs=1)),
-                                ("rf", RandomForestClassifier(n_estimators=80, random_state=42, class_weight="balanced", n_jobs=1)),
+                                ("et", ExtraTreesClassifier(n_estimators=60, random_state=42, class_weight="balanced", n_jobs=1)),
                                 ("lr", LogisticRegression(max_iter=1000, C=0.4, class_weight="balanced", random_state=42)),
                             ],
                             voting="soft",
@@ -1141,6 +1218,7 @@ def train_models(
         "multimodal_samples": multimodal_count,
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
     }
+    _report(94, "กำลังบันทึกและอัปโหลดโมเดลขึ้นคลาวด์...")
     joblib.dump(bundle, model_path)
     _set_cached_model(user_id, model_path.stat().st_mtime, bundle, eng)
     sync_upload_file(model_path, remote_model, "application/octet-stream")
@@ -1168,6 +1246,7 @@ def train_models(
     }
     model_meta_path.write_text(json.dumps(status_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     sync_upload_file(model_meta_path, remote_meta, "application/json")
+    _report(100, "เทรนเสร็จสมบูรณ์")
 
     return {
         "status": "trained",

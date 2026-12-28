@@ -24,9 +24,11 @@ import {
   type EngineVersion,
   fetchMe,
   fetchSamples,
+  fetchTrainStatus,
   getStoredAuth,
   onUnauthorized,
   type PlateType,
+  pollTrainUntilDone,
   predictAudio,
   type PredictResponse,
   type SamplesResponse,
@@ -289,6 +291,8 @@ export default function App() {
 
   // Train state (Stage-2 Brain v5 options persisted locally)
   const [training, setTraining] = useState(false)
+  const [trainProgress, setTrainProgress] = useState(0)
+  const [trainStage, setTrainStage] = useState('')
   const [useAugmentation, setUseAugmentation] = useState<boolean>(() => loadStoredBool(USE_AUG_KEY, true))
   const [useRecency, setUseRecency] = useState<boolean>(() => loadStoredBool(USE_RECENCY_KEY, true))
   const [autoTrainOn5, setAutoTrainOn5] = useState<boolean>(() => loadStoredBool(AUTO_TRAIN_KEY, true))
@@ -353,8 +357,45 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (auth && !checkingAuth) {
-      void refresh(engine)
+    if (!auth || checkingAuth) return
+    void refresh(engine)
+    let cancelled = false
+    let resumedPolling = false
+    fetchTrainStatus(engine)
+      .then((st) => {
+        if (cancelled || st.status !== 'running' || training) return
+        resumedPolling = true
+        setTraining(true)
+        setTrainProgress(st.progress ?? 2)
+        setTrainStage(st.stage || 'กำลังเทรนโมเดล...')
+        return pollTrainUntilDone(engine, (pct, stage) => {
+          if (!cancelled) {
+            setTrainProgress(pct)
+            setTrainStage(stage)
+          }
+        }).then(async (res) => {
+          if (cancelled) return
+          const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy
+          setStatusMsg(
+            `เทรน ${engine} สำเร็จ! ผู้ชนะ: ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)`,
+          )
+          await refresh(engine)
+        })
+      })
+      .catch((err) => {
+        if (!cancelled && resumedPolling && err instanceof Error && err.message) {
+          setErrorMsg(err.message)
+        }
+      })
+      .finally(() => {
+        if (!cancelled && resumedPolling) {
+          setTraining(false)
+          setTrainProgress(0)
+          setTrainStage('')
+        }
+      })
+    return () => {
+      cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth, checkingAuth, engine])
@@ -481,8 +522,18 @@ export default function App() {
       let trainNote = ''
       if (engine === 'v5' && autoTrainOn5 && nextUntrained >= 5 && nextTotal >= 6) {
         setTraining(true)
+        setTrainProgress(2)
+        setTrainStage('กำลังเริ่มอัปเกรดโมเดล v5...')
         try {
-          const tr = await trainModel({ useAugmentation, useRecency, engine: 'v5' })
+          const tr = await trainModel({
+            useAugmentation,
+            useRecency,
+            engine: 'v5',
+            onProgress: (pct, stage) => {
+              setTrainProgress(pct)
+              setTrainStage(stage)
+            },
+          })
           const strat = STRATEGY_LABEL[tr.selected_strategy] ?? tr.selected_strategy
           trainNote = ` • อัปเกรดโมเดล v5 อัตโนมัติแล้ว (${strat}, CV ${(tr.hilo_cv_accuracy * 100).toFixed(1)}%)`
           await refresh('v5')
@@ -490,6 +541,8 @@ export default function App() {
           trainNote = ' • (บันทึกเฉลยแล้ว กดเทรนใหม่ในแท็บ 2 ได้)'
         } finally {
           setTraining(false)
+          setTrainProgress(0)
+          setTrainStage('')
         }
       }
 
@@ -508,6 +561,8 @@ export default function App() {
 
   const handleTrain = async () => {
     setTraining(true)
+    setTrainProgress(2)
+    setTrainStage('กำลังเริ่มเทรนโมเดล...')
     setErrorMsg(null)
     setStatusMsg(null)
     try {
@@ -515,6 +570,10 @@ export default function App() {
         useAugmentation: engine === 'v5' ? useAugmentation : false,
         useRecency: engine === 'v5' ? useRecency : false,
         engine,
+        onProgress: (pct, stage) => {
+          setTrainProgress(pct)
+          setTrainStage(stage)
+        },
       })
       const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy
       const scopeText =
@@ -533,6 +592,8 @@ export default function App() {
       setErrorMsg(err instanceof Error ? err.message : 'เทรนโมเดลไม่สำเร็จ')
     } finally {
       setTraining(false)
+      setTrainProgress(0)
+      setTrainStage('')
     }
   }
 
@@ -921,7 +982,7 @@ export default function App() {
                   onChange={(e) => setUseAugmentation(e.target.checked)}
                   className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
                 />
-                <span>Audio Augmentation (จำลองเสียงฝึก x3 ทนเสียงรบกวน)</span>
+                <span>Audio Augmentation (จำลองเสียงฝึก x2 ทนเสียงรบกวน)</span>
               </label>
               <label className="flex cursor-pointer items-center gap-2 select-none">
                 <input
@@ -952,13 +1013,29 @@ export default function App() {
             }`}
           >
             {training
-              ? isAdmin
-                ? `กำลังแข่งโมเดล ${engine} (Global) จากทุกยูสเซอร์...`
-                : `กำลังแข่งโมเดล ${engine}...`
+              ? `${trainStage || `กำลังเทรนโมเดล ${engine}...`} (${trainProgress}%)`
               : isAdmin
                 ? `เทรน Global Master Model ${engine} (รวมข้อมูลทุกยูสเซอร์)`
                 : `เทรนโมเดล ${engine} (Auto-ML คัดตัวที่แม่นที่สุด)`}
           </button>
+
+          {training && (
+            <div className="space-y-1.5 rounded-xl border border-indigo-500/40 bg-indigo-950/30 p-3">
+              <div className="flex items-center justify-between text-xs text-indigo-200">
+                <span className="font-medium">{trainStage || 'กำลังเทรนโมเดล...'}</span>
+                <span className="font-bold tabular-nums">{trainProgress}%</span>
+              </div>
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-indigo-400 transition-all duration-500"
+                  style={{ width: `${Math.max(4, Math.min(100, trainProgress))}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-slate-400">
+                ทำงานเบื้องหลังบนเซิร์ฟเวอร์ — ไม่หลุด Timeout แม้ใช้เวลานานครับ
+              </p>
+            </div>
+          )}
 
           {/* Auto-ML Leaderboard (v5) */}
           {data?.model.candidate_scores && Object.keys(data.model.candidate_scores).length > 0 && (
@@ -1175,7 +1252,7 @@ export default function App() {
                 onClick={handleTrain}
                 className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                {training ? 'กำลังอัปเกรด...' : 'อัปเกรดโมเดลเลย'}
+                {training ? `กำลังอัปเกรด ${trainProgress}%` : 'อัปเกรดโมเดลเลย'}
               </button>
             </div>
           )}

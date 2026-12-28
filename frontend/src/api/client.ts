@@ -314,11 +314,7 @@ export async function deleteSample(id: string, owner?: string): Promise<void> {
   await handleResponse(res)
 }
 
-export async function trainModel(options?: {
-  useAugmentation?: boolean
-  useRecency?: boolean
-  engine?: EngineVersion
-}): Promise<{
+export interface TrainResult {
   status: string
   feature_version: number
   engine?: EngineVersion
@@ -338,17 +334,87 @@ export async function trainModel(options?: {
   multimodal_samples: number
   hilo_cv_accuracy: number
   trained_at: string
-}> {
+}
+
+export interface TrainStatusResponse {
+  status: 'idle' | 'running' | 'trained' | 'error'
+  job_id?: string
+  engine?: EngineVersion
+  progress?: number
+  stage?: string
+  result?: TrainResult | null
+  error?: string | null
+}
+
+export async function fetchTrainStatus(engine: EngineVersion = 'v5'): Promise<TrainStatusResponse> {
+  const res = await fetch(`/api/train/status?engine=${encodeURIComponent(engine)}`, {
+    headers: authHeaders(),
+  })
+  return handleResponse<TrainStatusResponse>(res)
+}
+
+export async function pollTrainUntilDone(
+  engine: EngineVersion = 'v5',
+  onProgress?: (progress: number, stage: string) => void,
+): Promise<TrainResult> {
+  const maxPolls = 320
+  let consecutiveErrors = 0
+  for (let i = 0; i < maxPolls; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    let st: TrainStatusResponse
+    try {
+      st = await fetchTrainStatus(engine)
+      consecutiveErrors = 0
+    } catch (err) {
+      consecutiveErrors += 1
+      if (consecutiveErrors > 4) {
+        throw err
+      }
+      continue
+    }
+    onProgress?.(st.progress ?? 0, st.stage ?? 'กำลังเทรนโมเดล...')
+    if (st.status === 'trained' && st.result) {
+      return st.result
+    }
+    if (st.status === 'error') {
+      throw new Error(st.error || 'เทรนโมเดลไม่สำเร็จ')
+    }
+    if (st.status === 'idle') {
+      throw new Error('งานเทรนถูกยกเลิกหรือเซิร์ฟเวอร์รีสตาร์ท กรุณากดเทรนใหม่อีกครั้ง')
+    }
+  }
+  throw new Error('การเทรนใช้เวลานานเกินกำหนด กรุณาลองรีเฟรชหน้าเพื่อตรวจสอบสถานะครับ')
+}
+
+export async function trainModel(options?: {
+  useAugmentation?: boolean
+  useRecency?: boolean
+  engine?: EngineVersion
+  onProgress?: (progress: number, stage: string) => void
+}): Promise<TrainResult> {
+  const eng = options?.engine ?? 'v5'
   const res = await fetch('/api/train', {
     method: 'POST',
     headers: { ...authHeaders(), 'Content-Type': 'application/json' },
     body: JSON.stringify({
       use_augmentation: options?.useAugmentation ?? true,
       use_recency: options?.useRecency ?? true,
-      engine: options?.engine ?? 'v5',
+      engine: eng,
     }),
   })
-  return handleResponse(res)
+  const payload = await handleResponse<TrainStatusResponse & Partial<TrainResult>>(res)
+  if (payload.status === 'running') {
+    options?.onProgress?.(payload.progress ?? 2, payload.stage ?? 'กำลังเริ่มเทรนโมเดล...')
+    return pollTrainUntilDone(eng, options?.onProgress)
+  }
+  if (payload.status === 'error') {
+    throw new Error(payload.error || 'เทรนโมเดลไม่สำเร็จ')
+  }
+  if (payload.status === 'trained') {
+    if (payload.result) return payload.result
+    return payload as TrainResult
+  }
+  throw new Error('ไม่สามารถเริ่มงานเทรนโมเดลได้')
 }
 
 export async function predictAudio(
