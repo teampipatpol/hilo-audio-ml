@@ -27,6 +27,7 @@ import {
   predictAudio,
   type PredictResponse,
   type SamplesResponse,
+  type SetupMode,
   trainModel,
   uploadSample,
 } from './api/client'
@@ -60,6 +61,60 @@ const STRATEGY_LABEL: Record<string, string> = {
 
 const EQUIP_DICE_KEY = 'hilo_dice_type'
 const EQUIP_PLATE_KEY = 'hilo_plate_type'
+const SETUP_MODE_KEY = 'hilo_setup_mode'
+const TOP_FACE_KEY = 'hilo_top_face'
+const FRONT_FACE_KEY = 'hilo_front_face'
+
+function validFrontFaces(top: number): number[] {
+  return [1, 2, 3, 4, 5, 6].filter((f) => f !== top && f !== 7 - top)
+}
+
+function formatFaceLabel(face: number): string {
+  return face === 1 ? 'หัน 1 (เอี่ยว)' : `หัน ${face}`
+}
+
+function formatOrientationBadge(
+  mode?: SetupMode,
+  top?: number | null,
+  front?: number | null,
+): string | null {
+  if (!mode || mode === 'pattern') return 'หน้าลาย'
+  const t = mode === 'face4' ? 4 : top
+  if (!t) return 'หน้าลาย'
+  return front ? `หน้า ${t} หัน ${front}` : `หน้า ${t}`
+}
+
+function loadStoredSetupMode(): SetupMode {
+  try {
+    const v = localStorage.getItem(SETUP_MODE_KEY)
+    if (v === 'pattern' || v === 'face4' || v === 'custom') return v
+  } catch {
+    // ignore
+  }
+  return 'pattern'
+}
+
+function loadStoredTopFace(): number {
+  try {
+    const v = Number(localStorage.getItem(TOP_FACE_KEY))
+    if ([1, 2, 3, 5, 6].includes(v)) return v
+  } catch {
+    // ignore
+  }
+  return 6
+}
+
+function loadStoredFrontFace(): number | null {
+  try {
+    const raw = localStorage.getItem(FRONT_FACE_KEY)
+    if (!raw) return null
+    const v = Number(raw)
+    if (v >= 1 && v <= 6) return v
+  } catch {
+    // ignore
+  }
+  return null
+}
 
 function loadStoredDiceType(): DiceType {
   try {
@@ -142,9 +197,12 @@ export default function App() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
-  // Equipment state (persisted locally for fast round-by-round switching)
+  // Equipment & starting orientation state (persisted locally for fast round-by-round switching)
   const [diceType, setDiceType] = useState<DiceType>(() => loadStoredDiceType())
   const [plateType, setPlateType] = useState<PlateType>(() => loadStoredPlateType())
+  const [setupMode, setSetupMode] = useState<SetupMode>(() => loadStoredSetupMode())
+  const [topFace, setTopFace] = useState<number>(() => loadStoredTopFace())
+  const [frontFace, setFrontFace] = useState<number | null>(() => loadStoredFrontFace())
 
   // Previous roll context (shared across collect & predict)
   const [usePrevDice, setUsePrevDice] = useState(true)
@@ -229,10 +287,22 @@ export default function App() {
     try {
       localStorage.setItem(EQUIP_DICE_KEY, diceType)
       localStorage.setItem(EQUIP_PLATE_KEY, plateType)
+      localStorage.setItem(SETUP_MODE_KEY, setupMode)
+      localStorage.setItem(TOP_FACE_KEY, String(topFace))
+      if (frontFace != null) {
+        localStorage.setItem(FRONT_FACE_KEY, String(frontFace))
+      } else {
+        localStorage.removeItem(FRONT_FACE_KEY)
+      }
     } catch {
       // ignore
     }
-  }, [diceType, plateType])
+  }, [diceType, plateType, setupMode, topFace, frontFace])
+
+  const effectiveTopFace = setupMode === 'face4' ? 4 : setupMode === 'custom' ? topFace : null
+  const frontChoices = effectiveTopFace ? validFrontFaces(effectiveTopFace) : []
+  const safeFrontFace =
+    effectiveTopFace && frontFace != null && frontChoices.includes(frontFace) ? frontFace : null
 
   const runPredict = async (payload: CapturedPayload) => {
     setPredicting(true)
@@ -244,6 +314,9 @@ export default function App() {
         prevDice: usePrevDice ? prevDice : null,
         diceType,
         plateType,
+        setupMode,
+        topFace: effectiveTopFace,
+        frontFace: safeFrontFace,
       })
       setResult(res)
     } catch (err) {
@@ -272,9 +345,13 @@ export default function App() {
         prevDice: usePrevDice ? prevDice : null,
         diceType,
         plateType,
+        setupMode,
+        topFace: effectiveTopFace,
+        frontFace: safeFrontFace,
       })
+      const orientText = formatOrientationBadge(setupMode, effectiveTopFace, safeFrontFace)
       setStatusMsg(
-        `บันทึกสำเร็จ: [${rec.dice.join(', ')}] รวม ${rec.sum} (${OUTCOME_LABEL[rec.outcome]}) • ${DICE_TYPE_LABEL[diceType]} + ${PLATE_TYPE_LABEL[plateType]}`,
+        `บันทึกสำเร็จ: [${rec.dice.join(', ')}] รวม ${rec.sum} (${OUTCOME_LABEL[rec.outcome]}) • ${DICE_TYPE_LABEL[diceType]} + ${PLATE_TYPE_LABEL[plateType]} • ${orientText}`,
       )
       setPrevDice(rec.dice)
       setCollectPayload(null)
@@ -297,6 +374,9 @@ export default function App() {
         predictedHilo: result.hilo_prediction,
         diceType,
         plateType,
+        setupMode,
+        topFace: effectiveTopFace,
+        frontFace: safeFrontFace,
       })
       const correct = Boolean(rec.prediction_correct)
       setLastFeedback({
@@ -338,28 +418,94 @@ export default function App() {
   }
 
   const equipmentBar = (
-    <div className="grid grid-cols-2 gap-2.5 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
-      <div className="space-y-1">
-        <label className="text-[11px] font-semibold text-slate-400">ชนิดลูกเต๋า</label>
-        <select
-          value={diceType}
-          onChange={(e) => setDiceType(e.target.value as DiceType)}
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-semibold text-white"
-        >
-          <option value="opaque">ลูกขุ่น</option>
-          <option value="translucent">ลูกใส</option>
-        </select>
+    <div className="space-y-2.5 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
+      <div className="grid grid-cols-2 gap-2.5">
+        <div className="space-y-1">
+          <label className="text-[11px] font-semibold text-slate-400">ชนิดลูกเต๋า</label>
+          <select
+            value={diceType}
+            onChange={(e) => setDiceType(e.target.value as DiceType)}
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-semibold text-white"
+          >
+            <option value="opaque">ลูกขุ่น</option>
+            <option value="translucent">ลูกใส</option>
+          </select>
+        </div>
+        <div className="space-y-1">
+          <label className="text-[11px] font-semibold text-slate-400">ชนิดจาน / ถ้วย</label>
+          <select
+            value={plateType}
+            onChange={(e) => setPlateType(e.target.value as PlateType)}
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-semibold text-white"
+          >
+            <option value="clay">จานดินน้ำมัน</option>
+            <option value="normal">จานปกติ</option>
+          </select>
+        </div>
       </div>
-      <div className="space-y-1">
-        <label className="text-[11px] font-semibold text-slate-400">ชนิดจาน / ถ้วย</label>
-        <select
-          value={plateType}
-          onChange={(e) => setPlateType(e.target.value as PlateType)}
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-semibold text-white"
-        >
-          <option value="clay">จานดินน้ำมัน</option>
-          <option value="normal">จานปกติ</option>
-        </select>
+
+      {/* Starting Dice Orientation Selector (หน้าลาย / ตั้งหน้า 4 / ตั้งหน้าอื่น) */}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 border-t border-slate-800/80 pt-2.5">
+        <div className={`space-y-1 ${setupMode === 'pattern' ? 'sm:col-span-3' : setupMode === 'face4' ? 'sm:col-span-2' : ''}`}>
+          <label className="text-[11px] font-semibold text-slate-400">การตั้งหน้าก่อนเขย่า</label>
+          <select
+            value={setupMode}
+            onChange={(e) => {
+              const nextMode = e.target.value as SetupMode
+              setSetupMode(nextMode)
+              const nextTop = nextMode === 'face4' ? 4 : nextMode === 'custom' ? topFace : null
+              if (nextTop && frontFace != null && !validFrontFaces(nextTop).includes(frontFace)) {
+                setFrontFace(null)
+              }
+            }}
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-semibold text-white"
+          >
+            <option value="pattern">หน้าลาย (คละหน้า / ตามรอบก่อน)</option>
+            <option value="face4">ตั้งหน้า 4</option>
+            <option value="custom">ตั้งหน้าอื่น (1, 2, 3, 5, 6)</option>
+          </select>
+        </div>
+
+        {setupMode === 'custom' && (
+          <div className="space-y-1">
+            <label className="text-[11px] font-semibold text-slate-400">หน้าหงาย</label>
+            <select
+              value={topFace}
+              onChange={(e) => {
+                const nextTop = Number(e.target.value)
+                setTopFace(nextTop)
+                if (frontFace != null && !validFrontFaces(nextTop).includes(frontFace)) {
+                  setFrontFace(null)
+                }
+              }}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-semibold text-white"
+            >
+              {[1, 2, 3, 5, 6].map((f) => (
+                <option key={f} value={f}>
+                  หน้า {f}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {setupMode !== 'pattern' && effectiveTopFace != null && (
+          <div className="space-y-1">
+            <label className="text-[11px] font-semibold text-slate-400">หน้าหันข้างหน้า</label>
+            <select
+              value={safeFrontFace ?? ''}
+              onChange={(e) => setFrontFace(e.target.value ? Number(e.target.value) : null)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs font-semibold text-white"
+            >
+              <option value="">ไม่ระบุ</option>
+              {frontChoices.map((f) => (
+                <option key={f} value={f}>
+                  {formatFaceLabel(f)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -439,7 +585,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-bold text-white">Hi-Lo Multimodal ML</h1>
               <span className="rounded-md bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-bold text-indigo-300 border border-indigo-500/30">
-                v4
+                v4.1
               </span>
             </div>
             <p className="text-xs text-slate-400">กล้องจับการเขย่า + เสียงแยกช่วงเวลา + บริบทรอบก่อน</p>
@@ -488,7 +634,7 @@ export default function App() {
         <div className="mb-4 flex items-start gap-2 rounded-xl border border-amber-700/60 bg-amber-950/50 px-4 py-3 text-xs text-amber-200">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
           <span>
-            ระบบอัปเกรดเป็นโมเดล v4 (Auto-ML + กรอบ ROI + AV-Sync + อุปกรณ์ลูก/จาน) แล้ว กรุณาไปที่แท็บ{' '}
+            ระบบอัปเกรดเป็นโมเดล v4.1 (เพิ่มแกนตั้งหน้าเต๋า 3 มิติ: หน้าลาย / ตั้งหน้า 4) แล้ว กรุณาไปที่แท็บ{' '}
             <strong>2. เทรนโมเดล</strong> แล้วกดเทรนใหม่ครับ
           </span>
         </div>
@@ -643,6 +789,11 @@ export default function App() {
                       style={{ width: `${data.model.modality_weights.equipment}%` }}
                       title={`อุปกรณ์ ${data.model.modality_weights.equipment}%`}
                     />
+                    <div
+                      className="bg-fuchsia-400"
+                      style={{ width: `${data.model.modality_weights.orientation ?? 0}%` }}
+                      title={`ตั้งหน้าเต๋า ${data.model.modality_weights.orientation ?? 0}%`}
+                    />
                   </div>
                   <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
                     <span>
@@ -660,6 +811,10 @@ export default function App() {
                     <span>
                       <span className="mr-1 inline-block h-2 w-2 rounded-full bg-sky-400" />
                       อุปกรณ์ {data.model.modality_weights.equipment}%
+                    </span>
+                    <span>
+                      <span className="mr-1 inline-block h-2 w-2 rounded-full bg-fuchsia-400" />
+                      ตั้งหน้าเต๋า {data.model.modality_weights.orientation ?? 0}%
                     </span>
                   </div>
                 </div>
@@ -692,6 +847,11 @@ export default function App() {
                     {s.plate_type && (
                       <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
                         {PLATE_TYPE_LABEL[s.plate_type] ?? s.plate_type}
+                      </span>
+                    )}
+                    {s.setup_mode && (
+                      <span className="rounded bg-fuchsia-500/15 px-1.5 py-0.5 text-[10px] text-fuchsia-300">
+                        {formatOrientationBadge(s.setup_mode, s.top_face, s.front_face)}
                       </span>
                     )}
                     {s.motion?.has_video ? (
@@ -832,6 +992,16 @@ export default function App() {
                 <p className="text-xs leading-relaxed text-slate-200">
                   {result.shake_profile.style_summary}
                 </p>
+                {result.orientation && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="rounded bg-fuchsia-500/15 px-2 py-0.5 font-semibold text-fuchsia-300 border border-fuchsia-500/30">
+                      {result.orientation.label}
+                    </span>
+                    {result.orientation.axis_hint && (
+                      <span className="text-fuchsia-200/90">{result.orientation.axis_hint}</span>
+                    )}
+                  </div>
+                )}
                 <div className="flex flex-wrap gap-1.5 text-[11px]">
                   <span className="rounded bg-slate-900 px-2 py-0.5 text-slate-300 border border-slate-700">
                     โทน: {result.shake_profile.acoustic_tone}

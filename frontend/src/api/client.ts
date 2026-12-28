@@ -5,12 +5,22 @@ export interface AuthSession {
 
 export type DiceType = 'translucent' | 'opaque'
 export type PlateType = 'clay' | 'normal'
+export type SetupMode = 'pattern' | 'face4' | 'custom'
+
+export interface OrientationInfo {
+  setup_mode: SetupMode
+  top_face: number | null
+  front_face: number | null
+  label: string
+  axis_hint: string | null
+}
 
 export interface ModalityWeights {
   audio: number
   motion: number
   prev_dice: number
   equipment: number
+  orientation?: number
 }
 
 export interface Recommendation {
@@ -80,6 +90,9 @@ export interface SampleRecord {
   note: string
   dice_type?: DiceType
   plate_type?: PlateType
+  setup_mode?: SetupMode
+  top_face?: number | null
+  front_face?: number | null
   motion?: MotionTelemetry | null
   prev_dice?: [number, number, number] | null
   predicted_hilo?: 'low' | 'high' | null
@@ -122,6 +135,7 @@ export interface PredictResponse {
   modality_weights?: ModalityWeights | null
   selected_strategy?: string | null
   equipment?: { dice_type: DiceType; plate_type: PlateType }
+  orientation?: OrientationInfo
   shake_profile: ShakeProfile
   audio_diagnostics: AudioDiagnostics
 }
@@ -218,6 +232,9 @@ export async function uploadSample(
     predictedHilo?: 'low' | 'high' | null
     diceType?: DiceType
     plateType?: PlateType
+    setupMode?: SetupMode
+    topFace?: number | null
+    frontFace?: number | null
   },
 ): Promise<SampleRecord> {
   const form = new FormData()
@@ -240,6 +257,15 @@ export async function uploadSample(
   }
   if (options?.plateType) {
     form.append('plate_type', options.plateType)
+  }
+  if (options?.setupMode) {
+    form.append('setup_mode', options.setupMode)
+  }
+  if (options?.topFace != null) {
+    form.append('top_face', String(options.topFace))
+  }
+  if (options?.frontFace != null) {
+    form.append('front_face', String(options.frontFace))
   }
   const res = await fetch('/api/samples', {
     method: 'POST',
@@ -282,6 +308,9 @@ export async function predictAudio(
     prevDice?: [number, number, number] | null
     diceType?: DiceType
     plateType?: PlateType
+    setupMode?: SetupMode
+    topFace?: number | null
+    frontFace?: number | null
   },
 ): Promise<PredictResponse> {
   const form = new FormData()
@@ -297,6 +326,15 @@ export async function predictAudio(
   }
   if (options?.plateType) {
     form.append('plate_type', options.plateType)
+  }
+  if (options?.setupMode) {
+    form.append('setup_mode', options.setupMode)
+  }
+  if (options?.topFace != null) {
+    form.append('top_face', String(options.topFace))
+  }
+  if (options?.frontFace != null) {
+    form.append('front_face', String(options.frontFace))
   }
   const res = await fetch('/api/predict', {
     method: 'POST',

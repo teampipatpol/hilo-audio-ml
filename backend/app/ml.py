@@ -25,10 +25,11 @@ from sklearn.preprocessing import StandardScaler
 from .audio import convert_to_wav_16k, extract_features, extract_features_and_diagnostics
 from .storage import delete_object, sync_download_file, sync_upload_file
 
-FEATURE_VERSION = 4
+FEATURE_VERSION = 5
 
 VALID_DICE_TYPES = ("translucent", "opaque")
 VALID_PLATE_TYPES = ("clay", "normal")
+VALID_SETUP_MODES = ("pattern", "face4", "custom")
 
 MOTION_KEYS = [
     "has_video",
@@ -186,20 +187,135 @@ def _safe_f_classif(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarra
     return scores, pvals
 
 
+def sanitize_orientation(
+    setup_mode: str | None,
+    top_face: int | str | None = None,
+    front_face: int | str | None = None,
+) -> tuple[str, int | None, int | None]:
+    mode = (setup_mode or "pattern").strip().lower()
+    if mode not in VALID_SETUP_MODES or mode == "pattern":
+        return ("pattern", None, None)
+
+    if mode == "face4":
+        top: int | None = 4
+    else:
+        try:
+            top = int(top_face) if top_face not in (None, "") else None
+        except (TypeError, ValueError):
+            top = None
+        if top is None or top < 1 or top > 6:
+            return ("pattern", None, None)
+
+    front: int | None = None
+    if front_face not in (None, ""):
+        try:
+            f_val = int(front_face)
+            if 1 <= f_val <= 6 and f_val not in (top, 7 - top):
+                front = f_val
+        except (TypeError, ValueError):
+            front = None
+    return (mode, top, front)
+
+
+def orientation_to_vector(
+    setup_mode: str | None,
+    top_face: int | str | None,
+    front_face: int | str | None,
+    motion: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """Encode starting die orientation + 3D kinematic axis coupled with camera vertical_ratio (15 dims)."""
+    mode, top, front = sanitize_orientation(setup_mode, top_face, front_face)
+    if mode == "pattern" or top is None:
+        return np.zeros(15, dtype=np.float32)
+
+    is_fixed = 1.0
+    is_face4 = 1.0 if top == 4 else 0.0
+    has_front = 1.0 if front is not None else 0.0
+    bottom = 7 - top
+
+    top_bottom_enc = [
+        1.0 if face == top else (0.5 if face == bottom else 0.0)
+        for face in range(1, 7)
+    ]
+
+    if isinstance(motion, dict) and float(motion.get("has_video", 0.0)) >= 0.5:
+        try:
+            vr = float(motion.get("vertical_ratio", 0.5))
+        except (TypeError, ValueError):
+            vr = 0.5
+        vr = max(0.0, min(1.0, vr if np.isfinite(vr) else 0.5))
+    else:
+        vr = 0.5
+
+    if front is not None:
+        back = 7 - front
+        kinematic_wheel = [
+            1.0 if face in (top, bottom) else (vr if face in (front, back) else 1.0 - vr)
+            for face in range(1, 7)
+        ]
+    else:
+        kinematic_wheel = [
+            1.0 if face in (top, bottom) else 0.5
+            for face in range(1, 7)
+        ]
+
+    return np.array([is_fixed, is_face4, has_front, *top_bottom_enc, *kinematic_wheel], dtype=np.float32)
+
+
+def describe_orientation(
+    setup_mode: str | None,
+    top_face: int | str | None = None,
+    front_face: int | str | None = None,
+) -> dict[str, Any]:
+    mode, top, front = sanitize_orientation(setup_mode, top_face, front_face)
+    if mode == "pattern" or top is None:
+        return {
+            "setup_mode": "pattern",
+            "top_face": None,
+            "front_face": None,
+            "label": "หน้าลาย (ตามรอบก่อน)",
+            "axis_hint": None,
+        }
+    bottom = 7 - top
+    if front is None:
+        return {
+            "setup_mode": mode,
+            "top_face": top,
+            "front_face": None,
+            "label": f"ตั้งหน้า {top} (ไม่ระบุหน้าหัน)",
+            "axis_hint": f"บน-ล่าง {{{top},{bottom}}}",
+        }
+    back = 7 - front
+    sides = [f for f in range(1, 7) if f not in (top, bottom, front, back)]
+    pitch_axis = f"{{{top},{front},{bottom},{back}}}"
+    roll_axis = f"{{{top},{sides[0]},{bottom},{sides[1]}}}"
+    return {
+        "setup_mode": mode,
+        "top_face": top,
+        "front_face": front,
+        "label": f"ตั้งหน้า {top} หัน {front}",
+        "axis_hint": f"แกนขึ้น-ลง {pitch_axis} • แกนข้าง {roll_axis}",
+    }
+
+
 def build_feature_vector(
     audio_vec: np.ndarray,
     motion: dict[str, Any] | None,
     prev_dice: list[int] | None,
     dice_type: str | None = None,
     plate_type: str | None = None,
+    setup_mode: str | None = "pattern",
+    top_face: int | str | None = None,
+    front_face: int | str | None = None,
 ) -> np.ndarray:
-    """Fuse audio, camera shake motion, previous-roll context, and equipment into one vector."""
+    """Fuse audio, camera shake motion, previous-roll context, equipment, and 3D orientation."""
     vec = np.concatenate(
         [
             audio_vec.astype(np.float32),
             motion_to_vector(motion),
             prev_dice_to_vector(prev_dice),
             equipment_to_vector(dice_type, plate_type),
+            orientation_to_vector(setup_mode, top_face, front_face, motion=motion),
         ]
     ).astype(np.float32)
     return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
@@ -343,6 +459,9 @@ def add_sample(
     predicted_hilo: str | None = None,
     dice_type: str = "opaque",
     plate_type: str = "clay",
+    setup_mode: str = "pattern",
+    top_face: int | None = None,
+    front_face: int | None = None,
 ) -> dict[str, Any]:
     paths = _user_paths(user_id)
     outcome = derive_outcome(dice)
@@ -357,6 +476,7 @@ def add_sample(
     clean_motion = sanitize_motion(motion)
     clean_prev = sanitize_prev_dice(prev_dice)
     clean_dice_type, clean_plate_type = sanitize_equipment(dice_type, plate_type)
+    clean_mode, clean_top, clean_front = sanitize_orientation(setup_mode, top_face, front_face)
     pred = predicted_hilo if predicted_hilo in ("low", "high") else None
     prediction_correct = (pred == hilo_binary) if pred is not None else None
 
@@ -369,6 +489,9 @@ def add_sample(
         "note": note,
         "dice_type": clean_dice_type,
         "plate_type": clean_plate_type,
+        "setup_mode": clean_mode,
+        "top_face": clean_top,
+        "front_face": clean_front,
         "motion": clean_motion,
         "prev_dice": clean_prev,
         "predicted_hilo": pred,
@@ -426,7 +549,16 @@ def train_models(user_id: str) -> dict[str, Any]:
         audio_dim = int(audio_feats.shape[0])
         if isinstance(motion, dict) and float(motion.get("has_video", 0.0)) >= 0.5:
             multimodal_count += 1
-        fused = build_feature_vector(audio_feats, motion, prev_dice, d_type, p_type)
+        fused = build_feature_vector(
+            audio_feats,
+            motion,
+            prev_dice,
+            d_type,
+            p_type,
+            it.get("setup_mode"),
+            it.get("top_face"),
+            it.get("front_face"),
+        )
         X_list.append(fused)
         y_hilo.append(it["hilo_binary"])
         y_outcome.append(it["outcome"])
@@ -523,11 +655,13 @@ def train_models(user_id: str) -> dict[str, Any]:
     m_end = audio_dim + len(MOTION_KEYS)
     p_end = m_end + 9
     e_end = p_end + 6
+    o_end = e_end + 15
     raw_weights = {
         "audio": float(np.sum(importances[:audio_dim])),
         "motion": float(np.sum(importances[audio_dim:m_end])),
         "prev_dice": float(np.sum(importances[m_end:p_end])),
         "equipment": float(np.sum(importances[p_end:e_end])),
+        "orientation": float(np.sum(importances[e_end:o_end])),
     }
     total_w = sum(raw_weights.values())
     if total_w > 1e-8:
@@ -538,7 +672,7 @@ def train_models(user_id: str) -> dict[str, Any]:
             top_k = max(modality_weights, key=modality_weights.get)
             modality_weights[top_k] = max(0, modality_weights[top_k] + diff)
     else:
-        modality_weights = {"audio": 50, "motion": 25, "prev_dice": 15, "equipment": 10}
+        modality_weights = {"audio": 45, "motion": 25, "prev_dice": 10, "equipment": 10, "orientation": 10}
 
     # 2. Detailed Outcome model (low / high / eleven / triple)
     if len(set(y_outcome)) >= 2:
@@ -686,6 +820,9 @@ def predict_audio(
     prev_dice: list[int] | None = None,
     dice_type: str = "opaque",
     plate_type: str = "clay",
+    setup_mode: str = "pattern",
+    top_face: int | None = None,
+    front_face: int | None = None,
 ) -> dict[str, Any]:
     paths = _user_paths(user_id)
     sync_download_file(paths["model_path"], f"{_remote_prefix(user_id)}/models/hilo_model.joblib")
@@ -694,9 +831,10 @@ def predict_audio(
 
     bundle = _load_model_bundle(user_id)
     if bundle.get("feature_version") != FEATURE_VERSION:
-        raise ValueError("อัปเกรดระบบวิเคราะห์เป็น v4 แล้ว กรุณากด Train Model ใหม่อีกครั้งครับ")
+        raise ValueError("อัปเกรดระบบวิเคราะห์เป็น v4.1 (ตั้งหน้าเต๋า 3 มิติ) แล้ว กรุณากด Train Model ใหม่อีกครั้งครับ")
 
     clean_dice_type, clean_plate_type = sanitize_equipment(dice_type, plate_type)
+    clean_mode, clean_top, clean_front = sanitize_orientation(setup_mode, top_face, front_face)
     wav_bytes = convert_to_wav_16k(raw_bytes, filename=filename)
     tmp_path = paths["model_dir"] / f"_tmp_{uuid.uuid4().hex[:8]}.wav"
     try:
@@ -710,7 +848,16 @@ def predict_audio(
         if tmp_path.exists():
             tmp_path.unlink()
 
-    feats = build_feature_vector(audio_feats, motion, prev_dice, clean_dice_type, clean_plate_type).reshape(1, -1)
+    feats = build_feature_vector(
+        audio_feats,
+        motion,
+        prev_dice,
+        clean_dice_type,
+        clean_plate_type,
+        clean_mode,
+        clean_top,
+        clean_front,
+    ).reshape(1, -1)
 
     hilo_model: Pipeline = bundle["hilo_model"]
     outcome_model: Pipeline = bundle["outcome_model"]
@@ -793,6 +940,7 @@ def predict_audio(
         "modality_weights": bundle.get("modality_weights"),
         "selected_strategy": bundle.get("selected_strategy"),
         "equipment": {"dice_type": clean_dice_type, "plate_type": clean_plate_type},
+        "orientation": describe_orientation(clean_mode, clean_top, clean_front),
         "shake_profile": shake_profile,
         "audio_diagnostics": audio_diag,
     }

@@ -53,6 +53,16 @@ def _parse_optional_json(raw: str) -> Any:
         return None
 
 
+def _parse_optional_int(raw: str) -> int | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "storage": "supabase" if is_cloud_enabled() else "local"}
@@ -124,6 +134,9 @@ async def create_sample(
     predicted_hilo: str = Form(""),
     dice_type: str = Form("opaque"),
     plate_type: str = Form("clay"),
+    setup_mode: str = Form("pattern"),
+    top_face: str = Form(""),
+    front_face: str = Form(""),
     user: str = Depends(get_current_user),
 ):
     raw = await audio.read()
@@ -143,6 +156,9 @@ async def create_sample(
             pred_val,
             dice_type,
             plate_type,
+            setup_mode,
+            _parse_optional_int(top_face),
+            _parse_optional_int(front_face),
         )
         return record
     except Exception as exc:
@@ -172,6 +188,9 @@ async def run_predict(
     prev_dice: str = Form(""),
     dice_type: str = Form("opaque"),
     plate_type: str = Form("clay"),
+    setup_mode: str = Form("pattern"),
+    top_face: str = Form(""),
+    front_face: str = Form(""),
     user: str = Depends(get_current_user),
 ):
     raw = await audio.read()
@@ -187,6 +206,9 @@ async def run_predict(
             prev_obj if isinstance(prev_obj, list) else None,
             dice_type,
             plate_type,
+            setup_mode,
+            _parse_optional_int(top_face),
+            _parse_optional_int(front_face),
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
