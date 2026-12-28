@@ -222,15 +222,6 @@ async function handleResponse<T>(res: Response, skipAuthLogout = false): Promise
   return res.json()
 }
 
-export async function registerUser(username: string, password: string): Promise<AuthSession> {
-  const res = await fetch('/api/auth/register', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  })
-  return handleResponse<AuthSession>(res, true)
-}
-
 export async function loginUser(username: string, password: string): Promise<AuthSession> {
   const res = await fetch('/api/auth/login', {
     method: 'POST',
@@ -238,6 +229,25 @@ export async function loginUser(username: string, password: string): Promise<Aut
     body: JSON.stringify({ username, password }),
   })
   return handleResponse<AuthSession>(res, true)
+}
+
+export async function adminListUsers(): Promise<{ users: string[] }> {
+  const res = await fetch('/api/admin/users', {
+    headers: authHeaders(),
+  })
+  return handleResponse<{ users: string[] }>(res)
+}
+
+export async function adminCreateUser(
+  username: string,
+  password: string,
+): Promise<{ username: string; created: boolean; users: string[] }> {
+  const res = await fetch('/api/admin/users', {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+  return handleResponse<{ username: string; created: boolean; users: string[] }>(res)
 }
 
 export async function fetchMe(): Promise<{ username: string; is_admin?: boolean }> {

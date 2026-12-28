@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from .auth import authenticate_user, is_admin_user, list_all_usernames, register_user, verify_token
+from .auth import authenticate_user, create_user_by_admin, is_admin_user, list_all_usernames, verify_token
 from .ml import (
     add_sample,
     delete_sample,
@@ -197,8 +197,25 @@ async def health():
 
 @app.post("/api/auth/register")
 def api_register(body: AuthRequest):
+    raise HTTPException(
+        status_code=403,
+        detail="ปิดการสมัครสมาชิกทั่วไปแล้ว กรุณาติดต่อ Admin เพื่อเพิ่มบัญชี",
+    )
+
+
+@app.get("/api/admin/users")
+def api_admin_list_users(user: str = Depends(get_current_user)):
+    if not is_admin_user(user):
+        raise HTTPException(status_code=403, detail="เฉพาะ Admin เท่านั้น")
+    return {"users": list_all_usernames()}
+
+
+@app.post("/api/admin/users")
+def api_admin_create_user(body: AuthRequest, user: str = Depends(get_current_user)):
+    if not is_admin_user(user):
+        raise HTTPException(status_code=403, detail="เฉพาะ Admin เท่านั้น")
     try:
-        return register_user(body.username, body.password)
+        return create_user_by_admin(body.username, body.password)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

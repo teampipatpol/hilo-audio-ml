@@ -167,6 +167,32 @@ def register_user(username: str, password: str) -> dict[str, str]:
     return {"username": uname, "token": create_token(uname), "is_admin": is_admin_user(uname)}
 
 
+def create_user_by_admin(username: str, password: str) -> dict[str, Any]:
+    uname = normalize_username(username)
+    pw = validate_password(password)
+    try:
+        sync_download_file(USERS_DB_PATH, "users.json", force=True)
+    except Exception:
+        pass
+    users = _load_users()
+    if uname in users:
+        raise ValueError("ชื่อผู้ใช้นี้มีอยู่ในระบบแล้ว")
+    salt_hex = secrets.token_hex(16)
+    pw_hash = _hash_password(pw, salt_hex)
+    users[uname] = {
+        "username": uname,
+        "salt": salt_hex,
+        "password_hash": pw_hash,
+        "created_at": int(time.time()),
+    }
+    _save_users(users)
+    return {
+        "username": uname,
+        "created": True,
+        "users": sorted(u for u in users.keys() if isinstance(u, str) and USERNAME_RE.fullmatch(u)),
+    }
+
+
 def authenticate_user(username: str, password: str) -> dict[str, str]:
     try:
         uname = normalize_username(username)

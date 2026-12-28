@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -13,9 +13,13 @@ import {
   Sparkles,
   Trash2,
   User,
+  UserPlus,
+  X,
   XCircle,
 } from 'lucide-react'
 import {
+  adminCreateUser,
+  adminListUsers,
   type AuthSession,
   clearAuth,
   type ConfidenceTier,
@@ -310,6 +314,15 @@ export default function App() {
   const [revealDice, setRevealDice] = useState<[number, number, number]>([2, 4, 5])
   const [savingReveal, setSavingReveal] = useState(false)
   const [lastFeedback, setLastFeedback] = useState<{ correct: boolean; summary: string } | null>(null)
+
+  // Admin Add-User modal state
+  const [showAddUser, setShowAddUser] = useState(false)
+  const [newUsername, setNewUsername] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [creatingUser, setCreatingUser] = useState(false)
+  const [addUserError, setAddUserError] = useState<string | null>(null)
+  const [addUserSuccess, setAddUserSuccess] = useState<string | null>(null)
+  const [existingUsers, setExistingUsers] = useState<string[]>([])
 
   const handleLogout = () => {
     clearAuth()
@@ -607,6 +620,36 @@ export default function App() {
     await refresh()
   }
 
+  const handleOpenAddUser = () => {
+    setShowAddUser(true)
+    setAddUserError(null)
+    setAddUserSuccess(null)
+    setNewUsername('')
+    setNewPassword('')
+    adminListUsers()
+      .then((res) => setExistingUsers(res.users))
+      .catch(() => {})
+  }
+
+  const handleAdminCreateUser = async (e: FormEvent) => {
+    e.preventDefault()
+    setAddUserError(null)
+    setAddUserSuccess(null)
+    setCreatingUser(true)
+    try {
+      const res = await adminCreateUser(newUsername, newPassword)
+      setAddUserSuccess(`เพิ่มบัญชี @${res.username} สำเร็จแล้ว`)
+      setExistingUsers(res.users)
+      setNewUsername('')
+      setNewPassword('')
+      void refresh()
+    } catch (err) {
+      setAddUserError(err instanceof Error ? err.message : 'สร้างบัญชีไม่สำเร็จ')
+    } finally {
+      setCreatingUser(false)
+    }
+  }
+
   const isAdmin = auth?.username === 'admin'
   const untrainedCount = Math.max(0, (data?.summary.total ?? 0) - (data?.model.num_samples ?? 0))
 
@@ -850,6 +893,17 @@ export default function App() {
             <LogOut className="h-3.5 w-3.5" />
             ออก
           </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={handleOpenAddUser}
+              className="inline-flex items-center gap-1 rounded-lg border border-cyan-600/70 bg-cyan-950/60 px-2.5 py-1.5 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-900/70 hover:text-white"
+              title="เพิ่มบัญชีผู้ใช้ใหม่ (Admin เท่านั้น)"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              เพิ่ม User
+            </button>
+          )}
         </div>
       </header>
 
@@ -1607,6 +1661,107 @@ export default function App() {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Admin Add-User Modal */}
+      {showAddUser && isAdmin && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm"
+          onClick={() => setShowAddUser(false)}
+        >
+          <div
+            className="w-full max-w-sm space-y-4 rounded-2xl border border-cyan-700/60 bg-slate-900 p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-500/20 text-cyan-300">
+                  <UserPlus className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-bold text-white">เพิ่มบัญชีผู้ใช้ใหม่</h2>
+                  <p className="text-[11px] text-slate-400">เฉพาะ Admin เท่านั้น</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddUser(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                aria-label="ปิด"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAdminCreateUser} className="space-y-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-slate-300">ชื่อผู้ใช้</label>
+                <input
+                  type="text"
+                  value={newUsername}
+                  onChange={(e) => setNewUsername(e.target.value)}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  required
+                  placeholder="เช่น team123 (อังกฤษ/ตัวเลข 3-24 ตัว)"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-slate-300">รหัสผ่าน / PIN</label>
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  required
+                  placeholder="อย่างน้อย 4 ตัวอักษร"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+
+              {addUserError && (
+                <div className="rounded-xl border border-rose-800 bg-rose-950/60 px-3 py-2 text-xs text-rose-300">
+                  {addUserError}
+                </div>
+              )}
+              {addUserSuccess && (
+                <div className="rounded-xl border border-emerald-700/70 bg-emerald-950/60 px-3 py-2 text-xs text-emerald-300">
+                  {addUserSuccess}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={creatingUser}
+                className="w-full rounded-xl bg-cyan-600 py-2.5 text-sm font-bold text-white transition hover:bg-cyan-500 disabled:opacity-50"
+              >
+                {creatingUser ? 'กำลังสร้างบัญชี...' : 'สร้างบัญชีผู้ใช้'}
+              </button>
+            </form>
+
+            {existingUsers.length > 0 && (
+              <div className="space-y-1.5 border-t border-slate-800 pt-3">
+                <div className="text-[11px] font-semibold text-slate-400">
+                  บัญชีทั้งหมดในระบบ ({existingUsers.length})
+                </div>
+                <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                  {existingUsers.map((u) => (
+                    <span
+                      key={u}
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium border ${
+                        u === 'admin'
+                          ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300'
+                          : 'border-slate-700 bg-slate-950 text-slate-300'
+                      }`}
+                    >
+                      @{u}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>
