@@ -42,6 +42,14 @@ FEATURE_VERSION = 5
 VALID_DICE_TYPES = ("translucent", "opaque")
 VALID_PLATE_TYPES = ("clay", "normal")
 VALID_SETUP_MODES = ("pattern", "face4", "custom")
+VALID_ENGINES = ("v5", "v4.2")
+
+
+def sanitize_engine(engine: str | None) -> str:
+    raw = (engine or "v5").strip().lower()
+    if raw in ("v4.2", "v42", "4.2"):
+        return "v4.2"
+    return "v5"
 
 MOTION_KEYS = [
     "has_video",
@@ -66,7 +74,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 _USER_ID_RE = re.compile(r"^[a-z0-9_-]{3,24}$")
-_MAX_CACHED_MODELS = 5
+_MAX_CACHED_MODELS = 6
 _MODEL_CACHE: dict[str, dict[str, Any]] = {}
 
 
@@ -428,24 +436,44 @@ def _compute_recency_weights(n: int, enabled: bool) -> np.ndarray:
     return np.exp(np.linspace(math.log(0.45), 0.0, n)).astype(np.float32)
 
 
-def _set_cached_model(user_id: str, mtime: float, bundle: dict[str, Any]) -> None:
-    if user_id in _MODEL_CACHE:
-        _MODEL_CACHE.pop(user_id)
+def _engine_model_paths(user_id: str, engine: str = "v5") -> tuple[Path, Path, str, str]:
+    eng = sanitize_engine(engine)
+    paths = _user_paths(user_id)
+    if eng == "v4.2":
+        return (
+            paths["model_dir"] / "hilo_model_v42.joblib",
+            paths["model_dir"] / "model_status_v42.json",
+            f"{_remote_prefix(user_id)}/models/hilo_model_v42.joblib",
+            f"{_remote_prefix(user_id)}/models/model_status_v42.json",
+        )
+    return (
+        paths["model_path"],
+        paths["model_meta_path"],
+        f"{_remote_prefix(user_id)}/models/hilo_model.joblib",
+        f"{_remote_prefix(user_id)}/models/model_status.json",
+    )
+
+
+def _set_cached_model(user_id: str, mtime: float, bundle: dict[str, Any], engine: str = "v5") -> None:
+    key = f"{user_id}:{sanitize_engine(engine)}"
+    if key in _MODEL_CACHE:
+        _MODEL_CACHE.pop(key)
     elif len(_MODEL_CACHE) >= _MAX_CACHED_MODELS:
         oldest_key = next(iter(_MODEL_CACHE))
         _MODEL_CACHE.pop(oldest_key, None)
-    _MODEL_CACHE[user_id] = {"mtime": mtime, "bundle": bundle}
+    _MODEL_CACHE[key] = {"mtime": mtime, "bundle": bundle}
 
 
-def _load_model_bundle(user_id: str) -> dict[str, Any]:
-    paths = _user_paths(user_id)
-    model_path = paths["model_path"]
+def _load_model_bundle(user_id: str, engine: str = "v5") -> dict[str, Any]:
+    eng = sanitize_engine(engine)
+    model_path, _, _, _ = _engine_model_paths(user_id, eng)
     mtime = model_path.stat().st_mtime
-    cached = _MODEL_CACHE.get(user_id)
+    key = f"{user_id}:{eng}"
+    cached = _MODEL_CACHE.get(key)
     if cached is not None and cached["mtime"] == mtime:
         return cached["bundle"]
     bundle = joblib.load(model_path)
-    _set_cached_model(user_id, mtime, bundle)
+    _set_cached_model(user_id, mtime, bundle, eng)
     return bundle
 
 
@@ -570,17 +598,19 @@ def train_models(
     pool_usernames: list[str] | None = None,
     use_augmentation: bool = True,
     use_recency: bool = True,
+    engine: str = "v5",
 ) -> dict[str, Any]:
-    """Train Stage-2 Brain (v5) multimodal models with leak-free augmentation & recency weighting.
+    """Train multimodal ensemble models for the selected engine slot ("v5" or locked "v4.2").
 
-    Auto-ML Leaderboard competes:
-    - full_ensemble (v3 baseline, un-augmented)
-    - selected_ensemble (v4)
-    - hgb_ensemble (v5: HistGradientBoosting + ExtraTrees + LogisticRegression)
-    - mlp_neural (v5: 2-layer Neural Network MLP)
-    - compact_pca (v4)
+    - "v5": Stage-2 Brain (full/selected/hgb/mlp/pca + optional augmentation & recency)
+    - "v4.2": Strictly locked formula (full/selected/pca only, NO augmentation/recency/MLP/HGB)
     """
-    paths = _user_paths(user_id)
+    eng = sanitize_engine(engine)
+    if eng == "v4.2":
+        use_augmentation = False
+        use_recency = False
+
+    model_path, model_meta_path, remote_model, remote_meta = _engine_model_paths(user_id, eng)
     is_global = bool(pool_usernames)
     if is_global and pool_usernames is not None:
         items = load_all_users_metadata(pool_usernames)
@@ -808,7 +838,7 @@ def train_models(
                 pipe.fit(X_tr, y_tr)
 
     candidate_names: list[str] = ["full_ensemble", "selected_ensemble"]
-    if n_samples >= 10:
+    if eng == "v5" and n_samples >= 10:
         candidate_names.extend(["hgb_ensemble", "mlp_neural"])
     if n_samples >= 15 and min_train_fold >= 10 and min(10, min_train_fold - 2, X.shape[1]) >= 2:
         candidate_names.append("compact_pca")
@@ -943,7 +973,8 @@ def train_models(
 
     bundle = {
         "feature_version": FEATURE_VERSION,
-        "brain_stage": "v5",
+        "engine": eng,
+        "brain_stage": eng,
         "scope": scope,
         "source_users": source_users,
         "source_user_count": len(source_users),
@@ -962,18 +993,15 @@ def train_models(
         "multimodal_samples": multimodal_count,
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
     }
-    joblib.dump(bundle, paths["model_path"])
-    _set_cached_model(user_id, paths["model_path"].stat().st_mtime, bundle)
-    sync_upload_file(
-        paths["model_path"],
-        f"{_remote_prefix(user_id)}/models/hilo_model.joblib",
-        "application/octet-stream",
-    )
+    joblib.dump(bundle, model_path)
+    _set_cached_model(user_id, model_path.stat().st_mtime, bundle, eng)
+    sync_upload_file(model_path, remote_model, "application/octet-stream")
 
     status_payload = {
         "ready": True,
         "feature_version": FEATURE_VERSION,
-        "brain_stage": "v5",
+        "engine": eng,
+        "brain_stage": eng,
         "scope": scope,
         "source_users": source_users,
         "source_user_count": len(source_users),
@@ -989,17 +1017,14 @@ def train_models(
         "hilo_cv_accuracy": round(hilo_cv_acc, 4),
         "trained_at": bundle["trained_at"],
     }
-    paths["model_meta_path"].write_text(json.dumps(status_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    sync_upload_file(
-        paths["model_meta_path"],
-        f"{_remote_prefix(user_id)}/models/model_status.json",
-        "application/json",
-    )
+    model_meta_path.write_text(json.dumps(status_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    sync_upload_file(model_meta_path, remote_meta, "application/json")
 
     return {
         "status": "trained",
         "feature_version": FEATURE_VERSION,
-        "brain_stage": "v5",
+        "engine": eng,
+        "brain_stage": eng,
         "scope": scope,
         "source_users": source_users,
         "source_user_count": len(source_users),
@@ -1017,16 +1042,18 @@ def train_models(
     }
 
 
-def get_model_status(user_id: str) -> dict[str, Any]:
-    paths = _user_paths(user_id)
-    sync_download_file(paths["model_meta_path"], f"{_remote_prefix(user_id)}/models/model_status.json")
-    if paths["model_meta_path"].exists():
+def get_model_status(user_id: str, engine: str = "v5") -> dict[str, Any]:
+    eng = sanitize_engine(engine)
+    model_path, model_meta_path, _, remote_meta = _engine_model_paths(user_id, eng)
+    sync_download_file(model_meta_path, remote_meta)
+    if model_meta_path.exists():
         try:
-            meta = json.loads(paths["model_meta_path"].read_text(encoding="utf-8"))
+            meta = json.loads(model_meta_path.read_text(encoding="utf-8"))
             version = meta.get("feature_version")
             return {
                 "ready": bool(meta.get("ready", True)),
-                "brain_stage": meta.get("brain_stage"),
+                "engine": eng,
+                "brain_stage": meta.get("brain_stage") or eng,
                 "scope": meta.get("scope", "personal"),
                 "source_users": meta.get("source_users", []),
                 "source_user_count": meta.get("source_user_count", 0),
@@ -1046,9 +1073,10 @@ def get_model_status(user_id: str) -> dict[str, Any]:
             }
         except Exception:
             pass
-    if not paths["model_path"].exists():
+    if not model_path.exists():
         return {
             "ready": False,
+            "engine": eng,
             "brain_stage": None,
             "scope": "personal",
             "source_users": [],
@@ -1069,6 +1097,7 @@ def get_model_status(user_id: str) -> dict[str, Any]:
         }
     return {
         "ready": True,
+        "engine": eng,
         "brain_stage": None,
         "scope": "personal",
         "source_users": [],
@@ -1100,15 +1129,18 @@ def predict_audio(
     setup_mode: str = "pattern",
     top_face: int | None = None,
     front_face: int | None = None,
+    engine: str = "v5",
 ) -> dict[str, Any]:
+    eng = sanitize_engine(engine)
     paths = _user_paths(user_id)
-    sync_download_file(paths["model_path"], f"{_remote_prefix(user_id)}/models/hilo_model.joblib")
-    if not paths["model_path"].exists():
-        raise ValueError("ยังไม่มีโมเดล กรุณาเก็บข้อมูลเสียงและกด Train Model ก่อนครับ")
+    model_path, _, remote_model, _ = _engine_model_paths(user_id, eng)
+    sync_download_file(model_path, remote_model)
+    if not model_path.exists():
+        raise ValueError(f"ยังไม่มีโมเดล {eng} กรุณากดเทรนโมเดล {eng} ในแท็บ 2 ก่อนครับ")
 
-    bundle = _load_model_bundle(user_id)
+    bundle = _load_model_bundle(user_id, eng)
     if bundle.get("feature_version") != FEATURE_VERSION:
-        raise ValueError("อัปเกรดระบบวิเคราะห์เป็น v4.1 (ตั้งหน้าเต๋า 3 มิติ) แล้ว กรุณากด Train Model ใหม่อีกครั้งครับ")
+        raise ValueError(f"อัปเกรดระบบแล้ว กรุณากดเทรนโมเดล {eng} ใหม่อีกครั้งครับ")
 
     clean_dice_type, clean_plate_type = sanitize_equipment(dice_type, plate_type)
     clean_mode, clean_top, clean_front = sanitize_orientation(setup_mode, top_face, front_face)
@@ -1203,6 +1235,7 @@ def predict_audio(
     shake_profile = summarize_shake_profile(motion, audio_diag)
 
     return {
+        "engine": eng,
         "hilo_prediction": hilo_pred,
         "hilo_probabilities": hilo_probs,
         "outcome_probabilities": outcome_probs,

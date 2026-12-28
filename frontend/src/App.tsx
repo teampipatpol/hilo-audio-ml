@@ -20,6 +20,7 @@ import {
   clearAuth,
   deleteSample,
   type DiceType,
+  type EngineVersion,
   fetchMe,
   fetchSamples,
   getStoredAuth,
@@ -70,6 +71,17 @@ const FRONT_FACE_KEY = 'hilo_front_face'
 const USE_AUG_KEY = 'hilo_use_aug'
 const USE_RECENCY_KEY = 'hilo_use_recency'
 const AUTO_TRAIN_KEY = 'hilo_auto_train_5'
+const ENGINE_KEY = 'hilo_engine_version'
+
+function loadStoredEngine(): EngineVersion {
+  try {
+    const v = localStorage.getItem(ENGINE_KEY)
+    if (v === 'v4.2' || v === 'v5') return v
+  } catch {
+    // ignore
+  }
+  return 'v5'
+}
 
 function loadStoredBool(key: string, fallback: boolean): boolean {
   try {
@@ -209,6 +221,9 @@ function DicePicker({ value, onChange, title = 'ระบุผลลูกเ�
 export default function App() {
   const [auth, setAuth] = useState<AuthSession | null>(() => getStoredAuth())
   const [checkingAuth, setCheckingAuth] = useState<boolean>(() => Boolean(getStoredAuth()))
+  const [engine, setEngine] = useState<EngineVersion>(() => loadStoredEngine())
+  const engineRef = useRef<EngineVersion>(engine)
+  engineRef.current = engine
   const [tab, setTab] = useState<Tab>('predict')
   const [data, setData] = useState<SamplesResponse | null>(null)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
@@ -260,10 +275,11 @@ export default function App() {
     prevInitRef.current = false
   }
 
-  const refresh = async () => {
+  const refresh = async (targetEngine?: EngineVersion) => {
     if (!getStoredAuth()) return
+    const eng = targetEngine ?? engineRef.current
     try {
-      const res = await fetchSamples()
+      const res = await fetchSamples(eng)
       setData(res)
       if (!prevInitRef.current && res.samples.length > 0) {
         setPrevDice(res.samples[0].dice)
@@ -298,10 +314,24 @@ export default function App() {
 
   useEffect(() => {
     if (auth && !checkingAuth) {
-      void refresh()
+      void refresh(engine)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth, checkingAuth])
+  }, [auth, checkingAuth, engine])
+
+  const handleSwitchEngine = (next: EngineVersion) => {
+    if (next === engine) return
+    setEngine(next)
+    setResult(null)
+    setStatusMsg(null)
+    setErrorMsg(null)
+    setLastFeedback(null)
+    try {
+      localStorage.setItem(ENGINE_KEY, next)
+    } catch {
+      // ignore
+    }
+  }
 
   useEffect(() => {
     try {
@@ -340,6 +370,7 @@ export default function App() {
         setupMode,
         topFace: effectiveTopFace,
         frontFace: safeFrontFace,
+        engine,
       })
       setResult(res)
     } catch (err) {
@@ -408,13 +439,13 @@ export default function App() {
       await refresh()
 
       let trainNote = ''
-      if (autoTrainOn5 && nextUntrained >= 5 && nextTotal >= 6) {
+      if (engine === 'v5' && autoTrainOn5 && nextUntrained >= 5 && nextTotal >= 6) {
         setTraining(true)
         try {
-          const tr = await trainModel({ useAugmentation, useRecency })
+          const tr = await trainModel({ useAugmentation, useRecency, engine: 'v5' })
           const strat = STRATEGY_LABEL[tr.selected_strategy] ?? tr.selected_strategy
-          trainNote = ` • อัปเกรดโมเดลอัตโนมัติแล้ว (${strat}, CV ${(tr.hilo_cv_accuracy * 100).toFixed(1)}%)`
-          await refresh()
+          trainNote = ` • อัปเกรดโมเดล v5 อัตโนมัติแล้ว (${strat}, CV ${(tr.hilo_cv_accuracy * 100).toFixed(1)}%)`
+          await refresh('v5')
         } catch {
           trainNote = ' • (บันทึกเฉลยแล้ว กดเทรนใหม่ในแท็บ 2 ได้)'
         } finally {
@@ -440,7 +471,11 @@ export default function App() {
     setErrorMsg(null)
     setStatusMsg(null)
     try {
-      const res = await trainModel({ useAugmentation, useRecency })
+      const res = await trainModel({
+        useAugmentation: engine === 'v5' ? useAugmentation : false,
+        useRecency: engine === 'v5' ? useRecency : false,
+        engine,
+      })
       const strat = STRATEGY_LABEL[res.selected_strategy] ?? res.selected_strategy
       const scopeText =
         res.scope === 'global'
@@ -451,9 +486,9 @@ export default function App() {
           ? ` (ฝึก ${res.augmented_train_samples} คลิปรวม Augmentation)`
           : ''
       setStatusMsg(
-        `เทรน v5 สำเร็จ!${scopeText} ผู้ชนะ: ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)${augText}`,
+        `เทรน ${engine} สำเร็จ!${scopeText} ผู้ชนะ: ${strat} | CV: ${(res.hilo_cv_accuracy * 100).toFixed(1)}% (เทียบฐาน v3: ${(res.baseline_cv_accuracy * 100).toFixed(1)}%)${augText}`,
       )
-      await refresh()
+      await refresh(engine)
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'เทรนโมเดลไม่สำเร็จ')
     } finally {
@@ -634,11 +669,36 @@ export default function App() {
             <Dices className="h-6 w-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-bold text-white">Hi-Lo Multimodal ML</h1>
-              <span className="rounded-md bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-bold text-indigo-300 border border-indigo-500/30">
-                v5
-              </span>
+              <div
+                className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px] font-bold"
+                role="group"
+                aria-label="เลือกเวอร์ชันโมเดล"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleSwitchEngine('v5')}
+                  className={`rounded-md px-2 py-0.5 transition ${
+                    engine === 'v5'
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  v5 ล่าสุด
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchEngine('v4.2')}
+                  className={`rounded-md px-2 py-0.5 transition ${
+                    engine === 'v4.2'
+                      ? 'bg-amber-500 text-slate-950 shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  v4.2
+                </button>
+              </div>
             </div>
             <p className="text-xs text-slate-400">กล้องจับการเขย่า + เสียงแยกช่วงเวลา + บริบทรอบก่อน</p>
           </div>
@@ -812,41 +872,52 @@ export default function App() {
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2.5 text-xs text-slate-300">
-            <label className="flex cursor-pointer items-center gap-2 select-none">
-              <input
-                type="checkbox"
-                checked={useAugmentation}
-                onChange={(e) => setUseAugmentation(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
-              />
-              <span>Audio Augmentation (จำลองเสียงฝึก x3 ทนเสียงรบกวน)</span>
-            </label>
-            <label className="flex cursor-pointer items-center gap-2 select-none">
-              <input
-                type="checkbox"
-                checked={useRecency}
-                onChange={(e) => setUseRecency(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
-              />
-              <span>Recency Weighting (เน้นน้ำหนักรอบล่าสุด)</span>
-            </label>
-          </div>
+          {engine === 'v5' ? (
+            <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2.5 text-xs text-slate-300">
+              <label className="flex cursor-pointer items-center gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={useAugmentation}
+                  onChange={(e) => setUseAugmentation(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
+                />
+                <span>Audio Augmentation (จำลองเสียงฝึก x3 ทนเสียงรบกวน)</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={useRecency}
+                  onChange={(e) => setUseRecency(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+                />
+                <span>Recency Weighting (เน้นน้ำหนักรอบล่าสุด)</span>
+              </label>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-amber-600/50 bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-200">
+              <strong>โหมดล็อก v4.2:</strong> ใช้เฉพาะ Ensemble / SelectKBest / PCA (ไม่ใช้
+              MLP / HGB / Augmentation / Recency) และแยกไฟล์โมเดลจาก v5 ไม่เขียนทับกันครับ
+            </div>
+          )}
 
           <button
             disabled={training}
             onClick={handleTrain}
             className={`w-full rounded-xl py-3.5 text-sm font-bold text-white transition disabled:opacity-50 ${
-              isAdmin ? 'bg-cyan-600 hover:bg-cyan-500' : 'bg-indigo-600 hover:bg-indigo-500'
+              engine === 'v4.2'
+                ? 'bg-amber-600 hover:bg-amber-500'
+                : isAdmin
+                  ? 'bg-cyan-600 hover:bg-cyan-500'
+                  : 'bg-indigo-600 hover:bg-indigo-500'
             }`}
           >
             {training
               ? isAdmin
-                ? 'กำลังแข่งโมเดล v5 (Global) จากทุกยูสเซอร์...'
-                : 'กำลังแข่งโมเดล v5 (MLP + HGB + Ensemble)...'
+                ? `กำลังแข่งโมเดล ${engine} (Global) จากทุกยูสเซอร์...`
+                : `กำลังแข่งโมเดล ${engine}...`
               : isAdmin
-                ? 'เทรน Global Master Model v5 (รวมข้อมูลทุกยูสเซอร์)'
-                : 'เทรนโมเดลใหม่ v5 (Auto-ML คัดตัวที่แม่นที่สุด)'}
+                ? `เทรน Global Master Model ${engine} (รวมข้อมูลทุกยูสเซอร์)`
+                : `เทรนโมเดล ${engine} (Auto-ML คัดตัวที่แม่นที่สุด)`}
           </button>
 
           {/* Auto-ML Leaderboard (v5) */}
@@ -1087,7 +1158,9 @@ export default function App() {
             onClick={() => predictPayload && void runPredict(predictPayload)}
             className="w-full rounded-xl bg-emerald-600 py-3.5 text-sm font-bold text-white transition hover:bg-emerald-500 disabled:opacity-40"
           >
-            {predicting ? 'กำลังวิเคราะห์เสียง + การเขย่า...' : 'วิเคราะห์ความน่าจะเป็น'}
+            {predicting
+              ? `กำลังวิเคราะห์เสียง + การเขย่า (${engine})...`
+              : `วิเคราะห์ความน่าจะเป็น (${engine})`}
           </button>
 
           {result && (
@@ -1137,6 +1210,17 @@ export default function App() {
                       }`}
                     >
                       {result.models_agree ? 'สูง-ต่ำ / หน้า 1-6 สอดคล้องกัน' : 'สูง-ต่ำ / หน้า 1-6 ขัดแย้งกัน'}
+                    </span>
+                  )}
+                  {result.engine && (
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-bold border ${
+                        result.engine === 'v4.2'
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                          : 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
+                      }`}
+                    >
+                      โหมด {result.engine}
                     </span>
                   )}
                   {result.audio_diagnostics.av_synced && (
@@ -1290,15 +1374,17 @@ export default function App() {
                   onChange={setRevealDice}
                   title="เฉลยผลจริงหลังเปิดฝา (บันทึกเพื่อสอนโมเดลต่อ)"
                 />
-                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
-                  <input
-                    type="checkbox"
-                    checked={autoTrainOn5}
-                    onChange={(e) => setAutoTrainOn5(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
-                  />
-                  เทรนอัตโนมัติทุก 5 เฉลย (Auto-Train v5)
-                </label>
+                {engine === 'v5' && (
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoTrainOn5}
+                      onChange={(e) => setAutoTrainOn5(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+                    />
+                    เทรนอัตโนมัติทุก 5 เฉลย (Auto-Train v5)
+                  </label>
+                )}
                 <button
                   disabled={!predictPayload || savingReveal || training}
                   onClick={handleRevealAndLearn}

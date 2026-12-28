@@ -21,6 +21,7 @@ from .ml import (
     load_all_users_metadata,
     load_metadata,
     predict_audio,
+    sanitize_engine,
     train_models,
 )
 from .storage import is_cloud_enabled
@@ -44,6 +45,7 @@ class AuthRequest(BaseModel):
 class TrainRequest(BaseModel):
     use_augmentation: bool = True
     use_recency: bool = True
+    engine: str = "v5"
 
 
 def get_current_user(authorization: str | None = Header(default=None)) -> str:
@@ -103,7 +105,11 @@ def api_me(user: str = Depends(get_current_user)):
 
 
 @app.get("/api/samples")
-def list_samples(user: str = Depends(get_current_user)):
+def list_samples(
+    engine: str = "v5",
+    user: str = Depends(get_current_user),
+):
+    eng = sanitize_engine(engine)
     admin = is_admin_user(user)
     if admin:
         all_users = list_all_usernames()
@@ -142,7 +148,8 @@ def list_samples(user: str = Depends(get_current_user)):
     return {
         "summary": summary,
         "samples": list(reversed(items)),
-        "model": get_model_status(user),
+        "model": get_model_status(user, engine=eng),
+        "engine": eng,
         "storage": "supabase" if is_cloud_enabled() else "local",
         "is_admin": admin,
         "scope": scope,
@@ -216,6 +223,7 @@ def trigger_train(
 ):
     use_aug = True if body is None else body.use_augmentation
     use_rec = True if body is None else body.use_recency
+    eng = "v5" if body is None else sanitize_engine(body.engine)
     try:
         if is_admin_user(user):
             all_users = list_all_usernames()
@@ -226,8 +234,9 @@ def trigger_train(
                 pool_usernames=all_users,
                 use_augmentation=use_aug,
                 use_recency=use_rec,
+                engine=eng,
             )
-        return train_models(user, use_augmentation=use_aug, use_recency=use_rec)
+        return train_models(user, use_augmentation=use_aug, use_recency=use_rec, engine=eng)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -242,6 +251,7 @@ async def run_predict(
     setup_mode: str = Form("pattern"),
     top_face: str = Form(""),
     front_face: str = Form(""),
+    engine: str = Form("v5"),
     user: str = Depends(get_current_user),
 ):
     raw = await audio.read()
@@ -260,6 +270,7 @@ async def run_predict(
             setup_mode,
             _parse_optional_int(top_face),
             _parse_optional_int(front_face),
+            sanitize_engine(engine),
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

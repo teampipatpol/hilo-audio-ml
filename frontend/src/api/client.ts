@@ -7,6 +7,7 @@ export interface AuthSession {
 export type DiceType = 'translucent' | 'opaque'
 export type PlateType = 'clay' | 'normal'
 export type SetupMode = 'pattern' | 'face4' | 'custom'
+export type EngineVersion = 'v5' | 'v4.2'
 
 export interface OrientationInfo {
   setup_mode: SetupMode
@@ -71,6 +72,7 @@ export interface AudioDiagnostics {
 
 export interface ModelStatus {
   ready: boolean
+  engine?: EngineVersion
   brain_stage?: string | null
   scope?: 'global' | 'personal'
   source_users?: string[]
@@ -127,6 +129,7 @@ export interface SamplesResponse {
   }
   samples: SampleRecord[]
   model: ModelStatus
+  engine?: EngineVersion
   storage?: 'supabase' | 'local'
   is_admin?: boolean
   scope?: 'global' | 'personal'
@@ -134,6 +137,7 @@ export interface SamplesResponse {
 }
 
 export interface PredictResponse {
+  engine?: EngineVersion
   hilo_prediction: 'low' | 'high'
   hilo_probabilities: Record<string, number>
   outcome_probabilities: Record<string, number>
@@ -230,8 +234,10 @@ export async function fetchMe(): Promise<{ username: string; is_admin?: boolean 
   return handleResponse<{ username: string; is_admin?: boolean }>(res)
 }
 
-export async function fetchSamples(): Promise<SamplesResponse> {
-  const res = await fetch('/api/samples', { headers: authHeaders() })
+export async function fetchSamples(engine: EngineVersion = 'v5'): Promise<SamplesResponse> {
+  const res = await fetch(`/api/samples?engine=${encodeURIComponent(engine)}`, {
+    headers: authHeaders(),
+  })
   return handleResponse<SamplesResponse>(res)
 }
 
@@ -300,9 +306,11 @@ export async function deleteSample(id: string, owner?: string): Promise<void> {
 export async function trainModel(options?: {
   useAugmentation?: boolean
   useRecency?: boolean
+  engine?: EngineVersion
 }): Promise<{
   status: string
   feature_version: number
+  engine?: EngineVersion
   brain_stage?: string
   scope?: 'global' | 'personal'
   source_users?: string[]
@@ -325,6 +333,7 @@ export async function trainModel(options?: {
     body: JSON.stringify({
       use_augmentation: options?.useAugmentation ?? true,
       use_recency: options?.useRecency ?? true,
+      engine: options?.engine ?? 'v5',
     }),
   })
   return handleResponse(res)
@@ -340,6 +349,7 @@ export async function predictAudio(
     setupMode?: SetupMode
     topFace?: number | null
     frontFace?: number | null
+    engine?: EngineVersion
   },
 ): Promise<PredictResponse> {
   const form = new FormData()
@@ -364,6 +374,9 @@ export async function predictAudio(
   }
   if (options?.frontFace != null) {
     form.append('front_face', String(options.frontFace))
+  }
+  if (options?.engine) {
+    form.append('engine', options.engine)
   }
   const res = await fetch('/api/predict', {
     method: 'POST',
