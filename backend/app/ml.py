@@ -113,6 +113,106 @@ def derive_hilo_binary(dice: list[int]) -> str:
     return "low" if sum(dice) <= 10 else "high"
 
 
+# Precompute all 56 unique sorted 3-dice combinations with exact multinomial multiplicities (sum = 216)
+_ALL_3DICE_COMBOS: list[tuple[tuple[int, int, int], int, int, str]] = []
+for _a in range(1, 7):
+    for _b in range(_a, 7):
+        for _c in range(_b, 7):
+            _uniq = len({_a, _b, _c})
+            _mult = 1 if _uniq == 1 else (3 if _uniq == 2 else 6)
+            _total = _a + _b + _c
+            _out = derive_outcome([_a, _b, _c])
+            _ALL_3DICE_COMBOS.append(((_a, _b, _c), _mult, _total, _out))
+
+
+def _face_confidence_tier(prob: float) -> str:
+    if prob >= 0.75:
+        return "high"
+    if prob >= 0.55:
+        return "medium"
+    return "low"
+
+
+def _joint_bayes_3dice(
+    p_high_model: float,
+    raw_face_probs: dict[str, float],
+    outcome_probs: dict[str, float],
+) -> dict[str, Any]:
+    """Exact 56-combo (216-outcome) Bayesian fusion over High/Low, per-face 1..6, and outcome probs.
+
+    Guarantees mathematically consistent High/Low prediction, per-face probabilities, Top-3 dice,
+    and best 3-dice combo on the winning High/Low side.
+    """
+    p_h = min(0.97, max(0.03, float(p_high_model)))
+    p_l = 1.0 - p_h
+    q = {f: min(0.95, max(0.05, float(raw_face_probs.get(str(f), 0.5)))) for f in range(1, 7)}
+
+    weights: list[float] = []
+    for (a, b, c), mult, total, outcome in _ALL_3DICE_COMBOS:
+        present = {a, b, c}
+        like_face = 1.0
+        for f in range(1, 7):
+            like_face *= q[f] if f in present else (1.0 - q[f])
+        like_hilo = p_h if total >= 11 else p_l
+        like_out = 0.85 + 0.30 * float(outcome_probs.get(outcome, 0.25)) if outcome in outcome_probs else 1.0
+        weights.append(float(mult) * like_face * like_hilo * like_out)
+
+    total_w = sum(weights)
+    if total_w <= 1e-12:
+        combo_probs = [m / 216.0 for _, m, _, _ in _ALL_3DICE_COMBOS]
+    else:
+        combo_probs = [w / total_w for w in weights]
+
+    p_high_joint = sum(p for (_, _, total, _), p in zip(_ALL_3DICE_COMBOS, combo_probs) if total >= 11)
+    p_low_joint = 1.0 - p_high_joint
+    hilo_pred = "high" if p_high_joint >= p_low_joint else "low"
+    expected_sum = sum(total * p for (_, _, total, _), p in zip(_ALL_3DICE_COMBOS, combo_probs))
+
+    joint_face_probs: dict[str, float] = {}
+    for f in range(1, 7):
+        pf = sum(p for (combo, _, _, _), p in zip(_ALL_3DICE_COMBOS, combo_probs) if f in combo)
+        joint_face_probs[str(f)] = round(float(pf), 4)
+
+    ranked_faces = sorted(
+        [
+            {
+                "face": int(k),
+                "probability": v,
+                "tier": _face_confidence_tier(v),
+            }
+            for k, v in joint_face_probs.items()
+        ],
+        key=lambda x: x["probability"],
+        reverse=True,
+    )
+
+    # Best 3-dice combo matching the winning High/Low side
+    best_idx = -1
+    best_prob = -1.0
+    for idx, ((_, _, total, _), p) in enumerate(zip(_ALL_3DICE_COMBOS, combo_probs)):
+        side_ok = (total >= 11) if hilo_pred == "high" else (total <= 10)
+        if side_ok and p > best_prob:
+            best_prob = p
+            best_idx = idx
+    combo_tuple, _, combo_sum, combo_out = _ALL_3DICE_COMBOS[best_idx]
+    best_combo = {
+        "dice": list(combo_tuple),
+        "sum": int(combo_sum),
+        "outcome": combo_out,
+        "probability": round(float(best_prob), 4),
+    }
+
+    return {
+        "p_high_joint": p_high_joint,
+        "p_low_joint": p_low_joint,
+        "hilo_pred": hilo_pred,
+        "expected_sum": expected_sum,
+        "joint_face_probs": joint_face_probs,
+        "ranked_faces": ranked_faces,
+        "best_combo": best_combo,
+    }
+
+
 def sanitize_motion(motion: dict[str, Any] | None) -> dict[str, float] | None:
     """Return clean float dict with MOTION_KEYS or None."""
     if not motion or not isinstance(motion, dict):
@@ -629,6 +729,7 @@ def train_models(
     y_hilo: list[str] = []
     y_outcome: list[str] = []
     y_faces: list[list[int]] = []
+    is_mistake: list[bool] = []
     multimodal_count = 0
     source_users_set: set[str] = set()
 
@@ -673,9 +774,11 @@ def train_models(
         y_outcome.append(it["outcome"])
         dice_set = set(it["dice"])
         y_faces.append([1 if face in dice_set else 0 for face in range(1, 7)])
+        is_mistake.append(it.get("prediction_correct") is False)
 
     source_users = sorted(source_users_set)
     scope = "global" if is_global else "personal"
+    mistake_samples_count = sum(1 for m in is_mistake if m)
 
     if len(X_list) < 6:
         raise ValueError("ไฟล์เสียงที่ใช้งานได้มีน้อยกว่า 6 ตัวอย่าง")
@@ -683,12 +786,17 @@ def train_models(
     X = np.vstack(X_list)
     y_arr = np.array(y_hilo)
     Y_faces = np.array(y_faces, dtype=np.int32)
+    mistake_arr = np.array(is_mistake, dtype=bool)
 
     if len(set(y_hilo)) < 2:
         raise ValueError("ต้องมีข้อมูลทั้งฝั่ง 'ต่ำ' และ 'สูง' อย่างน้อยอย่างละ 1 ตัวอย่างครับ")
 
     n_samples = X.shape[0]
     recency_w = _compute_recency_weights(n_samples, use_recency)
+    if eng == "v5" and mistake_samples_count > 0:
+        sample_w = np.where(mistake_arr, recency_w * 1.85, recency_w).astype(np.float32)
+    else:
+        sample_w = recency_w
     k_best = min(28, X.shape[1])
 
     min_class_count = min(y_hilo.count("low"), y_hilo.count("high"))
@@ -703,13 +811,13 @@ def train_models(
     def _build_training_fold(train_idx: np.ndarray, include_aug: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         xs: list[np.ndarray] = [X[train_idx]]
         ys: list[str] = list(y_arr[train_idx])
-        ws: list[float] = list(recency_w[train_idx].astype(float))
+        ws: list[float] = list(sample_w[train_idx].astype(float))
         if include_aug:
             for i in train_idx:
                 for aug_vec in X_aug_groups[int(i)]:
                     xs.append(aug_vec.reshape(1, -1))
                     ys.append(str(y_arr[int(i)]))
-                    ws.append(float(0.65 * recency_w[int(i)]))
+                    ws.append(float(0.65 * sample_w[int(i)]))
         return np.vstack(xs), np.array(ys), np.array(ws, dtype=np.float32)
 
     def _make_candidate(name: str) -> Pipeline:
@@ -824,15 +932,20 @@ def train_models(
                 sorted_orig = np.sort(train_idx_orig)
                 recent_n = max(1, len(sorted_orig) // 4)
                 recent_idx = sorted_orig[-recent_n:]
-                X_fit = np.vstack([X_tr, X[recent_idx]])
-                y_fit = np.concatenate([y_tr, y_arr[recent_idx]])
+                X_fit = np.vstack([X_fit, X[recent_idx]])
+                y_fit = np.concatenate([y_fit, y_arr[recent_idx]])
+            if eng == "v5":
+                err_idx = [int(i) for i in train_idx_orig if mistake_arr[int(i)]]
+                if err_idx:
+                    X_fit = np.vstack([X_fit, X[err_idx]])
+                    y_fit = np.concatenate([y_fit, y_arr[err_idx]])
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", ConvergenceWarning)
                 pipe.fit(X_fit, y_fit)
         elif name == "full_ensemble":
             pipe.fit(X_tr, y_tr)
         else:
-            if use_recency or use_augmentation:
+            if use_recency or use_augmentation or (eng == "v5" and mistake_samples_count > 0):
                 pipe.fit(X_tr, y_tr, clf__sample_weight=sw_tr)
             else:
                 pipe.fit(X_tr, y_tr)
@@ -944,24 +1057,58 @@ def train_models(
                 ("clf", outcome_clf),
             ]
         )
-    if use_recency:
-        outcome_pipe.fit(X, y_outcome, clf__sample_weight=recency_w)
+    if use_recency or (eng == "v5" and mistake_samples_count > 0):
+        outcome_pipe.fit(X, y_outcome, clf__sample_weight=sample_w)
     else:
         outcome_pipe.fit(X, y_outcome)
 
     # 3. Per-face (1..6) multi-label classifier
-    face_pipe = Pipeline(
-        [
-            ("scaler", StandardScaler()),
-            (
-                "clf",
-                OneVsRestClassifier(
-                    ExtraTreesClassifier(n_estimators=80, random_state=42, class_weight="balanced", n_jobs=1)
+    if eng == "v5":
+        face_xs: list[np.ndarray] = [X]
+        face_ys: list[np.ndarray] = [Y_faces]
+        if use_augmentation:
+            for i in range(n_samples):
+                for aug_vec in X_aug_groups[i]:
+                    face_xs.append(aug_vec.reshape(1, -1))
+                    face_ys.append(Y_faces[i : i + 1])
+        if mistake_samples_count > 0:
+            err_indices = np.where(mistake_arr)[0]
+            face_xs.append(X[err_indices])
+            face_ys.append(Y_faces[err_indices])
+        X_face_fit = np.vstack(face_xs)
+        Y_face_fit = np.vstack(face_ys)
+        face_pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    OneVsRestClassifier(
+                        VotingClassifier(
+                            estimators=[
+                                ("et", ExtraTreesClassifier(n_estimators=80, random_state=42, class_weight="balanced", n_jobs=1)),
+                                ("rf", RandomForestClassifier(n_estimators=80, random_state=42, class_weight="balanced", n_jobs=1)),
+                                ("lr", LogisticRegression(max_iter=1000, C=0.4, class_weight="balanced", random_state=42)),
+                            ],
+                            voting="soft",
+                        )
+                    ),
                 ),
-            ),
-        ]
-    )
-    face_pipe.fit(X, Y_faces)
+            ]
+        )
+        face_pipe.fit(X_face_fit, Y_face_fit)
+    else:
+        face_pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    OneVsRestClassifier(
+                        ExtraTreesClassifier(n_estimators=80, random_state=42, class_weight="balanced", n_jobs=1)
+                    ),
+                ),
+            ]
+        )
+        face_pipe.fit(X, Y_faces)
 
     sorted_scores = dict(
         sorted(
@@ -984,6 +1131,7 @@ def train_models(
         "use_augmentation": use_augmentation,
         "use_recency": use_recency,
         "augmented_train_samples": augmented_train_samples,
+        "mistake_samples_count": mistake_samples_count if eng == "v5" else 0,
         "modality_weights": modality_weights,
         "hilo_model": hilo_pipe,
         "outcome_model": outcome_pipe,
@@ -1011,6 +1159,7 @@ def train_models(
         "use_augmentation": use_augmentation,
         "use_recency": use_recency,
         "augmented_train_samples": augmented_train_samples,
+        "mistake_samples_count": mistake_samples_count if eng == "v5" else 0,
         "modality_weights": modality_weights,
         "num_samples": len(X_list),
         "multimodal_samples": multimodal_count,
@@ -1034,6 +1183,7 @@ def train_models(
         "use_augmentation": use_augmentation,
         "use_recency": use_recency,
         "augmented_train_samples": augmented_train_samples,
+        "mistake_samples_count": mistake_samples_count if eng == "v5" else 0,
         "modality_weights": modality_weights,
         "num_samples": len(X_list),
         "multimodal_samples": multimodal_count,
@@ -1065,6 +1215,7 @@ def get_model_status(user_id: str, engine: str = "v5") -> dict[str, Any]:
                 "use_augmentation": meta.get("use_augmentation"),
                 "use_recency": meta.get("use_recency"),
                 "augmented_train_samples": meta.get("augmented_train_samples"),
+                "mistake_samples_count": meta.get("mistake_samples_count", 0),
                 "selected_strategy": meta.get("selected_strategy"),
                 "modality_weights": meta.get("modality_weights"),
                 "trained_at": meta.get("trained_at"),
@@ -1183,27 +1334,53 @@ def predict_audio(
     out_probs_raw = outcome_model.predict_proba(feats)[0]
     outcome_probs = {cls: round(float(p), 4) for cls, p in zip(out_classes, out_probs_raw)}
 
-    # Per-face (1..6) probabilities
+    # Raw per-face (1..6) probabilities
     face_probs_raw = face_model.predict_proba(feats)[0]
-    face_probs = {str(face): round(float(p), 4) for face, p in zip(range(1, 7), face_probs_raw)}
+    raw_face_probs = {str(face): round(float(p), 4) for face, p in zip(range(1, 7), face_probs_raw)}
 
-    # Probabilistic Consistency & Fusion with Expected Sum from 1-6 faces
-    face_weight_sum = sum(face_probs.values()) + 1e-6
-    expected_sum = round(
-        3.0 * sum(face * face_probs[str(face)] for face in range(1, 7)) / face_weight_sum,
-        2,
-    )
-    p_high_face = 1.0 / (1.0 + math.exp(-(expected_sum - 10.5) / 1.8))
-    p_high_blended = round(0.80 * p_high_model + 0.20 * p_high_face, 4)
-    p_low_blended = round(1.0 - p_high_blended, 4)
-    hilo_probs = {"low": p_low_blended, "high": p_high_blended}
-    hilo_pred = "high" if p_high_blended >= p_low_blended else "low"
-
+    # Raw agreement check BEFORE Joint Bayes fusion
+    raw_face_weight_sum = sum(raw_face_probs.values()) + 1e-6
+    raw_expected_sum = 3.0 * sum(face * raw_face_probs[str(face)] for face in range(1, 7)) / raw_face_weight_sum
     model_side = "high" if p_high_model >= 0.5 else "low"
-    face_side = "high" if expected_sum >= 10.5 else "low"
-    models_agree = model_side == face_side
+    raw_face_side = "high" if raw_expected_sum >= 10.5 else "low"
+    models_agree = model_side == raw_face_side
 
-    confidence_score = round(abs(p_high_blended - p_low_blended) * 100.0, 1)
+    # Exact 56-combo (216-outcome) Joint Bayes Inference
+    jb = _joint_bayes_3dice(p_high_model, raw_face_probs, outcome_probs)
+
+    if eng == "v5":
+        p_high_final = round(float(jb["p_high_joint"]), 4)
+        p_low_final = round(float(jb["p_low_joint"]), 4)
+        hilo_probs = {"low": p_low_final, "high": p_high_final}
+        hilo_pred = jb["hilo_pred"]
+        face_probs = jb["joint_face_probs"]
+        expected_sum = round(float(jb["expected_sum"]), 2)
+        ranked_faces = jb["ranked_faces"]
+        best_combo = jb["best_combo"]
+    else:
+        # Locked v4.2 original formula (with tier + best_combo attached for consistent UI)
+        face_probs = raw_face_probs
+        expected_sum = round(raw_expected_sum, 2)
+        p_high_face = 1.0 / (1.0 + math.exp(-(expected_sum - 10.5) / 1.8))
+        p_high_final = round(0.80 * p_high_model + 0.20 * p_high_face, 4)
+        p_low_final = round(1.0 - p_high_final, 4)
+        hilo_probs = {"low": p_low_final, "high": p_high_final}
+        hilo_pred = "high" if p_high_final >= p_low_final else "low"
+        ranked_faces = sorted(
+            [
+                {
+                    "face": int(k),
+                    "probability": v,
+                    "tier": _face_confidence_tier(v),
+                }
+                for k, v in face_probs.items()
+            ],
+            key=lambda x: x["probability"],
+            reverse=True,
+        )
+        best_combo = jb["best_combo"]
+
+    confidence_score = round(abs(p_high_final - p_low_final) * 100.0, 1)
     if confidence_score >= 35.0:
         confidence_level = "สูง"
     elif confidence_score >= 15.0:
@@ -1223,14 +1400,12 @@ def predict_audio(
         recommendation = {"action": "skip", "label": "แนะนำ: ข้ามรอบนี้", "reason": "ผลสูง-ต่ำกับแต้มคาดการณ์หน้า 1-6 ขัดแย้งกัน"}
     else:
         side_th = "สูง" if hilo_pred == "high" else "ต่ำ"
-        reason = "สัญญาณชัดและโมเดลสอดคล้องกัน" if models_agree else f"สัญญาณฝั่ง{side_th}ชัดกว่าแต้มรวมเฉลี่ย"
+        reason = (
+            "สัญญาณชัดและชุดลูก 3 ลูกสอดคล้องกับสูง-ต่ำ"
+            if eng == "v5" and models_agree
+            else ("สัญญาณชัดและโมเดลสอดคล้องกัน" if models_agree else f"สัญญาณฝั่ง{side_th}ชัดกว่าแต้มรวมเฉลี่ย")
+        )
         recommendation = {"action": hilo_pred, "label": f"แนะนำ: {side_th}", "reason": reason}
-
-    ranked_faces = sorted(
-        [{"face": int(k), "probability": v} for k, v in face_probs.items()],
-        key=lambda x: x["probability"],
-        reverse=True,
-    )
 
     shake_profile = summarize_shake_profile(motion, audio_diag)
 
@@ -1242,6 +1417,8 @@ def predict_audio(
         "face_probabilities": face_probs,
         "top_1_die": ranked_faces[0],
         "top_3_dice": ranked_faces[:3],
+        "best_combo": best_combo,
+        "mistake_samples_count": bundle.get("mistake_samples_count", 0),
         "confidence_score": confidence_score,
         "confidence_level": confidence_level,
         "expected_sum": expected_sum,

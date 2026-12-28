@@ -8,6 +8,14 @@ export type DiceType = 'translucent' | 'opaque'
 export type PlateType = 'clay' | 'normal'
 export type SetupMode = 'pattern' | 'face4' | 'custom'
 export type EngineVersion = 'v5' | 'v4.2'
+export type ConfidenceTier = 'high' | 'medium' | 'low'
+
+export interface BestCombo {
+  dice: [number, number, number]
+  sum: number
+  outcome: 'low' | 'high' | 'eleven' | 'triple'
+  probability: number
+}
 
 export interface OrientationInfo {
   setup_mode: SetupMode
@@ -85,6 +93,7 @@ export interface ModelStatus {
   use_augmentation?: boolean | null
   use_recency?: boolean | null
   augmented_train_samples?: number | null
+  mistake_samples_count?: number
   selected_strategy?: string | null
   modality_weights?: ModalityWeights | null
   trained_at: string | null
@@ -142,8 +151,10 @@ export interface PredictResponse {
   hilo_probabilities: Record<string, number>
   outcome_probabilities: Record<string, number>
   face_probabilities: Record<string, number>
-  top_1_die: { face: number; probability: number }
-  top_3_dice: { face: number; probability: number }[]
+  top_1_die: { face: number; probability: number; tier?: ConfidenceTier }
+  top_3_dice: { face: number; probability: number; tier?: ConfidenceTier }[]
+  best_combo?: BestCombo
+  mistake_samples_count?: number
   confidence_score: number
   confidence_level: string
   expected_sum?: number
@@ -321,6 +332,7 @@ export async function trainModel(options?: {
   use_augmentation?: boolean
   use_recency?: boolean
   augmented_train_samples?: number
+  mistake_samples_count?: number
   modality_weights: ModalityWeights
   num_samples: number
   multimodal_samples: number

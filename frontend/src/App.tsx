@@ -18,6 +18,7 @@ import {
 import {
   type AuthSession,
   clearAuth,
+  type ConfidenceTier,
   deleteSample,
   type DiceType,
   type EngineVersion,
@@ -81,6 +82,45 @@ function loadStoredEngine(): EngineVersion {
     // ignore
   }
   return 'v5'
+}
+
+function resolveTier(prob: number, tier?: ConfidenceTier): ConfidenceTier {
+  if (tier) return tier
+  if (prob >= 0.75) return 'high'
+  if (prob >= 0.55) return 'medium'
+  return 'low'
+}
+
+function tierStyle(prob: number, tier?: ConfidenceTier) {
+  const t = resolveTier(prob, tier)
+  if (t === 'high') {
+    return {
+      card: 'border-emerald-400/80 bg-emerald-950/55 shadow-[0_0_16px_rgba(16,185,129,0.22)]',
+      text: 'text-emerald-300',
+      num: 'text-emerald-300',
+      bar: 'bg-emerald-400',
+      badge: 'bg-emerald-400 text-slate-950',
+      label: 'ชัวร์มาก',
+    }
+  }
+  if (t === 'medium') {
+    return {
+      card: 'border-amber-400/60 bg-amber-950/35',
+      text: 'text-amber-300',
+      num: 'text-amber-300',
+      bar: 'bg-amber-400',
+      badge: 'bg-amber-400/20 text-amber-200 border border-amber-400/40',
+      label: 'มีลุ้น',
+    }
+  }
+  return {
+    card: 'border-slate-700 bg-slate-900/90',
+    text: 'text-slate-400',
+    num: 'text-slate-200',
+    bar: 'bg-slate-500',
+    badge: 'bg-slate-800 text-slate-400',
+    label: 'รอง',
+  }
 }
 
 function loadStoredBool(key: string, fallback: boolean): boolean {
@@ -927,12 +967,19 @@ export default function App() {
                 <h3 className="text-xs font-semibold text-slate-200">
                   ตารางแข่ง Auto-ML Leaderboard (คะแนน CV บนเสียงจริงเท่านั้น)
                 </h3>
-                {data.model.augmented_train_samples != null &&
-                  data.model.augmented_train_samples > data.model.num_samples && (
-                    <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/30">
-                      ฝึก {data.model.augmented_train_samples} คลิป (รวม Augmentation)
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {data.model.augmented_train_samples != null &&
+                    data.model.augmented_train_samples > data.model.num_samples && (
+                      <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/30">
+                        ฝึก {data.model.augmented_train_samples} คลิป (รวม Augmentation)
+                      </span>
+                    )}
+                  {engine === 'v5' && (data.model.mistake_samples_count ?? 0) > 0 && (
+                    <span className="rounded bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300 border border-rose-500/30">
+                      เน้นบทเรียนทายพลาด {data.model.mistake_samples_count} รอบ (1.85x)
                     </span>
                   )}
+                </div>
               </div>
               <div className="space-y-2">
                 {Object.entries(data.model.candidate_scores)
@@ -1317,34 +1364,92 @@ export default function App() {
                 )}
               </div>
 
-              {/* Top-1 & Top-3 Dice */}
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-3.5">
-                  <div className="text-xs text-amber-300">เต็ง 1 ลูกที่มั่นใจที่สุด</div>
-                  <div className="mt-1 flex items-baseline gap-2">
-                    <span className="text-3xl font-black text-amber-400">หน้า {result.top_1_die.face}</span>
-                    <span className="text-sm text-amber-200">
-                      ({Math.round(result.top_1_die.probability * 100)}%)
-                    </span>
-                  </div>
-                </div>
-                <div className="rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3.5">
-                  <div className="text-xs text-indigo-300">3 ลูกที่มีโอกาสออกสูงสุด</div>
-                  <div className="mt-2 flex gap-2">
-                    {result.top_3_dice.map((d) => (
-                      <div
-                        key={d.face}
-                        className="flex-1 rounded-lg border border-slate-700 bg-slate-900 py-1.5 text-center"
-                      >
-                        <div className="text-lg font-bold text-white">{d.face}</div>
-                        <div className="text-[11px] text-indigo-300">
-                          {Math.round(d.probability * 100)}%
+              {/* Top-1 & Top-3 Dice with Confidence Color Tiers (Green >=75%, Yellow 55-74%, Slate <55%) */}
+              {(() => {
+                const top1Style = tierStyle(result.top_1_die.probability, result.top_1_die.tier)
+                return (
+                  <div className="space-y-3">
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className={`rounded-xl border p-3.5 transition ${top1Style.card}`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-xs font-semibold ${top1Style.text}`}>
+                            เต็ง 1 ลูกที่มั่นใจที่สุด
+                          </span>
+                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${top1Style.badge}`}>
+                            {top1Style.label}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-baseline gap-2">
+                          <span className={`text-3xl font-black ${top1Style.num}`}>
+                            หน้า {result.top_1_die.face}
+                          </span>
+                          <span className={`text-sm font-bold ${top1Style.text}`}>
+                            ({Math.round(result.top_1_die.probability * 100)}%)
+                          </span>
                         </div>
                       </div>
-                    ))}
+                      <div className="rounded-xl border border-slate-700 bg-slate-950/60 p-3.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-200">3 ลูกที่มีโอกาสออกสูงสุด</span>
+                          {result.engine === 'v5' && (
+                            <span className="text-[10px] text-emerald-300">ซิงก์ตรงกับ สูง/ต่ำ</span>
+                          )}
+                        </div>
+                        <div className="mt-2 flex gap-2">
+                          {result.top_3_dice.map((d) => {
+                            const st = tierStyle(d.probability, d.tier)
+                            return (
+                              <div
+                                key={d.face}
+                                className={`flex-1 rounded-lg border py-1.5 px-1 text-center transition ${st.card}`}
+                              >
+                                <div className={`text-lg font-black ${st.num}`}>{d.face}</div>
+                                <div className={`text-[11px] font-bold ${st.text}`}>
+                                  {Math.round(d.probability * 100)}%
+                                </div>
+                                <span
+                                  className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[9px] font-bold ${st.badge}`}
+                                >
+                                  {st.label}
+                                </span>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Best 3-Dice Combo matching High/Low side */}
+                    {result.best_combo && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-slate-300">ชุด 3 ลูกที่สอดคล้องกับสูง/ต่ำสุด:</span>
+                          <span className="rounded-md bg-slate-950 px-2 py-0.5 font-black text-emerald-300 border border-emerald-500/40">
+                            [{result.best_combo.dice.join(' - ')}]
+                          </span>
+                          <span className="text-slate-300">
+                            รวม {result.best_combo.sum} ({OUTCOME_LABEL[result.best_combo.outcome]})
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 text-[10px] text-slate-400">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                            ≥75% ชัวร์มาก
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="h-2 w-2 rounded-full bg-amber-400" />
+                            55–74% มีลุ้น
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="h-2 w-2 rounded-full bg-slate-500" />
+                            &lt;55% รอง
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              </div>
+                )
+              })()}
 
               {/* All 6 Faces */}
               <div>
@@ -1353,13 +1458,15 @@ export default function App() {
                 </div>
                 <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
                   {[1, 2, 3, 4, 5, 6].map((face) => {
-                    const pct = Math.round((result.face_probabilities[String(face)] ?? 0) * 100)
+                    const prob = result.face_probabilities[String(face)] ?? 0
+                    const pct = Math.round(prob * 100)
+                    const st = tierStyle(prob)
                     return (
-                      <div key={face} className="rounded-lg border border-slate-800 bg-slate-950 p-2 text-center">
-                        <div className="text-xs text-slate-400">หน้า {face}</div>
-                        <div className="mt-0.5 text-base font-bold text-white">{pct}%</div>
-                        <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800">
-                          <div className="h-full bg-indigo-400" style={{ width: `${pct}%` }} />
+                      <div key={face} className={`rounded-lg border p-2 text-center transition ${st.card}`}>
+                        <div className={`text-xs font-semibold ${st.text}`}>หน้า {face}</div>
+                        <div className={`mt-0.5 text-base font-black ${st.num}`}>{pct}%</div>
+                        <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800/80">
+                          <div className={`h-full ${st.bar}`} style={{ width: `${pct}%` }} />
                         </div>
                       </div>
                     )
