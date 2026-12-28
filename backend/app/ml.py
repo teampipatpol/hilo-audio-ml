@@ -20,6 +20,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from .audio import convert_to_wav_16k, extract_features, extract_features_and_diagnostics
+from .storage import delete_object, sync_download_file, sync_upload_file
 
 FEATURE_VERSION = 3
 
@@ -259,8 +260,13 @@ def _load_model_bundle(user_id: str) -> dict[str, Any]:
     return bundle
 
 
+def _remote_prefix(user_id: str) -> str:
+    return f"users/{user_id}"
+
+
 def load_metadata(user_id: str) -> list[dict[str, Any]]:
     meta_path = _user_paths(user_id)["meta_path"]
+    sync_download_file(meta_path, f"{_remote_prefix(user_id)}/metadata.json")
     if not meta_path.exists():
         return []
     return json.loads(meta_path.read_text(encoding="utf-8"))
@@ -269,6 +275,7 @@ def load_metadata(user_id: str) -> list[dict[str, Any]]:
 def save_metadata(user_id: str, items: list[dict[str, Any]]) -> None:
     meta_path = _user_paths(user_id)["meta_path"]
     meta_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    sync_upload_file(meta_path, f"{_remote_prefix(user_id)}/metadata.json", "application/json")
 
 
 def add_sample(
@@ -289,6 +296,7 @@ def add_sample(
     sample_id = uuid.uuid4().hex[:12]
     wav_file = paths["samples_dir"] / f"{sample_id}.wav"
     wav_file.write_bytes(wav_bytes)
+    sync_upload_file(wav_file, f"{_remote_prefix(user_id)}/samples/{wav_file.name}", "audio/wav")
 
     clean_motion = sanitize_motion(motion)
     clean_prev = sanitize_prev_dice(prev_dice)
@@ -324,6 +332,7 @@ def delete_sample(user_id: str, sample_id: str) -> bool:
     wav_file = paths["samples_dir"] / f"{sample_id}.wav"
     if wav_file.exists():
         wav_file.unlink()
+    delete_object(f"{_remote_prefix(user_id)}/samples/{sample_id}.wav")
     save_metadata(user_id, new_items)
     return True
 
@@ -343,6 +352,7 @@ def train_models(user_id: str) -> dict[str, Any]:
 
     for it in items:
         wav_path = paths["samples_dir"] / it["file"]
+        sync_download_file(wav_path, f"{_remote_prefix(user_id)}/samples/{it['file']}")
         if not wav_path.exists():
             continue
         audio_feats = extract_features(wav_path)
@@ -424,6 +434,11 @@ def train_models(user_id: str) -> dict[str, Any]:
     }
     joblib.dump(bundle, paths["model_path"])
     _set_cached_model(user_id, paths["model_path"].stat().st_mtime, bundle)
+    sync_upload_file(
+        paths["model_path"],
+        f"{_remote_prefix(user_id)}/models/hilo_model.joblib",
+        "application/octet-stream",
+    )
 
     status_payload = {
         "ready": True,
@@ -434,6 +449,11 @@ def train_models(user_id: str) -> dict[str, Any]:
         "trained_at": bundle["trained_at"],
     }
     paths["model_meta_path"].write_text(json.dumps(status_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    sync_upload_file(
+        paths["model_meta_path"],
+        f"{_remote_prefix(user_id)}/models/model_status.json",
+        "application/json",
+    )
 
     return {
         "status": "trained",
@@ -447,6 +467,22 @@ def train_models(user_id: str) -> dict[str, Any]:
 
 def get_model_status(user_id: str) -> dict[str, Any]:
     paths = _user_paths(user_id)
+    sync_download_file(paths["model_meta_path"], f"{_remote_prefix(user_id)}/models/model_status.json")
+    if paths["model_meta_path"].exists():
+        try:
+            meta = json.loads(paths["model_meta_path"].read_text(encoding="utf-8"))
+            version = meta.get("feature_version")
+            return {
+                "ready": bool(meta.get("ready", True)),
+                "num_samples": meta.get("num_samples", 0),
+                "multimodal_samples": meta.get("multimodal_samples", 0),
+                "hilo_cv_accuracy": meta.get("hilo_cv_accuracy"),
+                "trained_at": meta.get("trained_at"),
+                "feature_version": version,
+                "needs_retrain": version != FEATURE_VERSION,
+            }
+        except Exception:
+            pass
     if not paths["model_path"].exists():
         return {
             "ready": False,
@@ -457,21 +493,6 @@ def get_model_status(user_id: str) -> dict[str, Any]:
             "feature_version": None,
             "needs_retrain": False,
         }
-    if paths["model_meta_path"].exists():
-        try:
-            meta = json.loads(paths["model_meta_path"].read_text(encoding="utf-8"))
-            version = meta.get("feature_version")
-            return {
-                "ready": True,
-                "num_samples": meta.get("num_samples", 0),
-                "multimodal_samples": meta.get("multimodal_samples", 0),
-                "hilo_cv_accuracy": meta.get("hilo_cv_accuracy"),
-                "trained_at": meta.get("trained_at"),
-                "feature_version": version,
-                "needs_retrain": version != FEATURE_VERSION,
-            }
-        except Exception:
-            pass
     return {
         "ready": True,
         "num_samples": 0,
@@ -491,6 +512,7 @@ def predict_audio(
     prev_dice: list[int] | None = None,
 ) -> dict[str, Any]:
     paths = _user_paths(user_id)
+    sync_download_file(paths["model_path"], f"{_remote_prefix(user_id)}/models/hilo_model.joblib")
     if not paths["model_path"].exists():
         raise ValueError("ยังไม่มีโมเดล กรุณาเก็บข้อมูลเสียงและกด Train Model ก่อนครับ")
 

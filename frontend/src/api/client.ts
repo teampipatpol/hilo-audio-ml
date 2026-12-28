@@ -78,6 +78,7 @@ export interface SamplesResponse {
   }
   samples: SampleRecord[]
   model: ModelStatus
+  storage?: 'supabase' | 'local'
 }
 
 export interface PredictResponse {

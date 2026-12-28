@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .storage import sync_download_file, sync_upload_file
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 USERS_DB_PATH = DATA_DIR / "users.json"
@@ -35,12 +37,14 @@ def _get_secret() -> bytes:
     env_secret = os.environ.get("AUTH_SECRET", "").strip()
     if env_secret:
         return env_secret.encode("utf-8")
+    sync_download_file(SECRET_PATH, ".auth_secret")
     if SECRET_PATH.exists():
         stored = SECRET_PATH.read_text(encoding="utf-8").strip()
         if stored:
             return stored.encode("utf-8")
     generated = secrets.token_hex(32)
     SECRET_PATH.write_text(generated, encoding="utf-8")
+    sync_upload_file(SECRET_PATH, ".auth_secret", "text/plain")
     return generated.encode("utf-8")
 
 
@@ -78,6 +82,7 @@ def _hash_password(password: str, salt_hex: str) -> str:
 
 
 def _load_users() -> dict[str, dict[str, Any]]:
+    sync_download_file(USERS_DB_PATH, "users.json")
     if not USERS_DB_PATH.exists():
         return {}
     try:
@@ -90,6 +95,7 @@ def _load_users() -> dict[str, dict[str, Any]]:
 def _save_users(users: dict[str, dict[str, Any]]) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     USERS_DB_PATH.write_text(json.dumps(users, ensure_ascii=False, indent=2), encoding="utf-8")
+    sync_upload_file(USERS_DB_PATH, "users.json", "application/json")
 
 
 def create_token(username: str) -> str:

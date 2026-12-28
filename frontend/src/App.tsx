@@ -5,6 +5,7 @@ import {
   Brain,
   Camera,
   CheckCircle2,
+  Cloud,
   Database,
   Dices,
   LogOut,
@@ -377,6 +378,15 @@ export default function App() {
             <User className="h-3.5 w-3.5 text-emerald-400" />
             <span>@{auth.username}</span>
           </div>
+          {data?.storage === 'supabase' && (
+            <div
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-700/60 bg-emerald-950/60 px-2 py-1.5 text-[11px] font-semibold text-emerald-300"
+              title="ข้อมูลและโมเดลถูกซิงก์เก็บถาวรบน Supabase Storage"
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              Supabase
+            </div>
+          )}
           <button
             type="button"
             onClick={handleLogout}

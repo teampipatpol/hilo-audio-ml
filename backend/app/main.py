@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .auth import authenticate_user, register_user, verify_token
 from .ml import add_sample, delete_sample, get_model_status, load_metadata, predict_audio, train_models
+from .storage import is_cloud_enabled
 
 app = FastAPI(title="Hi-Lo Multimodal ML API", version="0.3.0")
 
@@ -54,7 +55,7 @@ def _parse_optional_json(raw: str) -> Any:
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "storage": "supabase" if is_cloud_enabled() else "local"}
 
 
 @app.post("/api/auth/register")
@@ -103,7 +104,12 @@ def list_samples(user: str = Depends(get_current_user)):
             "accuracy": live_accuracy,
         },
     }
-    return {"summary": summary, "samples": list(reversed(items)), "model": get_model_status(user)}
+    return {
+        "summary": summary,
+        "samples": list(reversed(items)),
+        "model": get_model_status(user),
+        "storage": "supabase" if is_cloud_enabled() else "local",
+    }
 
 
 @app.post("/api/samples")
