@@ -330,15 +330,11 @@ export default function App() {
   const [addUserSuccess, setAddUserSuccess] = useState<string | null>(null)
   const [existingUsers, setExistingUsers] = useState<string[]>([])
 
-  // Notification Settings state (LINE Messaging API + Telegram Bot)
+  // Notification Settings state (Telegram Bot)
   const [notifySettings, setNotifySettings] = useState<NotifySettings | null>(null)
   const [showNotifyModal, setShowNotifyModal] = useState(false)
   const [notifyEnabled, setNotifyEnabled] = useState(false)
   const [notifyOnlyActionable, setNotifyOnlyActionable] = useState(false)
-  const [lineEnabled, setLineEnabled] = useState(false)
-  const [lineTokenInput, setLineTokenInput] = useState('')
-  const [lineToIdInput, setLineToIdInput] = useState('')
-  const [tgEnabled, setTgEnabled] = useState(false)
   const [tgTokenInput, setTgTokenInput] = useState('')
   const [tgChatIdInput, setTgChatIdInput] = useState('')
   const [savingNotify, setSavingNotify] = useState(false)
@@ -679,10 +675,6 @@ export default function App() {
   const syncNotifyForm = (ns: NotifySettings) => {
     setNotifyEnabled(ns.enabled)
     setNotifyOnlyActionable(ns.only_actionable)
-    setLineEnabled(ns.line_enabled)
-    setLineToIdInput(ns.line_to_id)
-    setLineTokenInput('')
-    setTgEnabled(ns.telegram_enabled)
     setTgChatIdInput(ns.telegram_chat_id)
     setTgTokenInput('')
   }
@@ -705,15 +697,12 @@ export default function App() {
     const saved = await updateNotifySettings({
       enabled: notifyEnabled,
       only_actionable: notifyOnlyActionable,
-      line_enabled: lineEnabled,
-      line_channel_access_token: lineTokenInput.trim() || undefined,
-      line_to_id: lineToIdInput.trim(),
-      telegram_enabled: tgEnabled,
+      line_enabled: false,
+      telegram_enabled: true,
       telegram_bot_token: tgTokenInput.trim() || undefined,
       telegram_chat_id: tgChatIdInput.trim(),
     })
     setNotifySettings(saved)
-    setLineTokenInput('')
     setTgTokenInput('')
     return saved
   }
@@ -724,7 +713,7 @@ export default function App() {
     setNotifyMsg(null)
     try {
       await saveNotifyFromForm()
-      setNotifyMsg({ ok: true, text: 'บันทึกการตั้งค่าแจ้งเตือนเรียบร้อยแล้ว (ซิงก์ขึ้น Supabase แล้ว)' })
+      setNotifyMsg({ ok: true, text: 'บันทึกการตั้งค่า Telegram เรียบร้อยแล้ว (ซิงก์ขึ้น Supabase แล้ว)' })
     } catch (err) {
       setNotifyMsg({ ok: false, text: err instanceof Error ? err.message : 'บันทึกไม่สำเร็จ' })
     } finally {
@@ -746,15 +735,7 @@ export default function App() {
     }
   }
 
-  const notifyActive = Boolean(
-    notifySettings?.enabled && (notifySettings.line_enabled || notifySettings.telegram_enabled),
-  )
-  const activeChannelNames = [
-    notifySettings?.line_enabled ? 'LINE' : null,
-    notifySettings?.telegram_enabled ? 'TG' : null,
-  ]
-    .filter(Boolean)
-    .join('+')
+  const notifyActive = Boolean(notifySettings?.enabled && notifySettings?.telegram_enabled)
 
   const isAdmin = auth?.username === 'admin'
   const untrainedCount = Math.max(0, (data?.summary.total ?? 0) - (data?.model.num_samples ?? 0))
@@ -998,7 +979,7 @@ export default function App() {
                 ? 'border-emerald-600/70 bg-emerald-950/50 text-emerald-200 hover:bg-emerald-900/60'
                 : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-white'
             }`}
-            title="ตั้งค่าแจ้งเตือนหลังทำนายเสร็จ (LINE / Telegram)"
+            title="ตั้งค่าแจ้งเตือนเข้า Telegram หลังทำนายเสร็จ"
           >
             <Bell className="h-3.5 w-3.5" />
             แจ้งเตือน
@@ -1449,9 +1430,7 @@ export default function App() {
               }`}
             >
               <Bell className="h-3.5 w-3.5" />
-              {notifyActive
-                ? `แจ้งเตือน: เปิด (${activeChannelNames})`
-                : 'ตั้งค่าแจ้งเตือน LINE / Telegram'}
+              {notifyActive ? 'แจ้งเตือน Telegram: เปิดอยู่' : 'ตั้งค่าแจ้งเตือน Telegram'}
             </button>
             <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
               <input
@@ -1798,25 +1777,25 @@ export default function App() {
         </div>
       )}
 
-      {/* Notification Settings Modal (LINE Messaging API + Telegram Bot) */}
+      {/* Notification Settings Modal (Telegram Bot) */}
       {showNotifyModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 py-6 backdrop-blur-sm overflow-y-auto"
           onClick={() => setShowNotifyModal(false)}
         >
           <div
-            className="w-full max-w-md space-y-4 rounded-2xl border border-emerald-700/50 bg-slate-900 p-5 shadow-2xl my-auto max-h-[90vh] overflow-y-auto"
+            className="w-full max-w-md space-y-4 rounded-2xl border border-sky-700/50 bg-slate-900 p-5 shadow-2xl my-auto max-h-[90vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-300">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/20 text-sky-300">
                   <Bell className="h-4 w-4" />
                 </div>
                 <div>
-                  <h2 className="text-sm font-bold text-white">ตั้งค่าแจ้งเตือนหลังทำนายเสร็จ</h2>
+                  <h2 className="text-sm font-bold text-white">ตั้งค่าแจ้งเตือน Telegram</h2>
                   <p className="text-[11px] text-slate-400">
-                    ยิงข้อความอัตโนมัติทันทีหลังวิเคราะห์คลิปเสียงเสร็จ
+                    ส่งผลทำนายเข้าแชทอัตโนมัติหลังวิเคราะห์คลิปเสียงเสร็จ
                   </p>
                 </div>
               </div>
@@ -1837,9 +1816,9 @@ export default function App() {
                     type="checkbox"
                     checked={notifyEnabled}
                     onChange={(e) => setNotifyEnabled(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-sky-500"
                   />
-                  เปิดแจ้งเตือนอัตโนมัติหลังทำนายเสร็จ
+                  เปิดแจ้งเตือนเข้า Telegram อัตโนมัติหลังทำนายเสร็จ
                 </label>
                 <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-300 select-none">
                   <input
@@ -1848,81 +1827,18 @@ export default function App() {
                     onChange={(e) => setNotifyOnlyActionable(e.target.checked)}
                     className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
                   />
-                  ส่งเฉพาะรอบที่แนะนำแทง (ไม่ส่งรอบข้าม — ประหยัดโควต้า LINE)
+                  ส่งเฉพาะรอบที่แนะนำแทง (ไม่ส่งรอบข้าม)
                 </label>
-              </div>
-
-              {/* LINE Messaging API */}
-              <div className="space-y-2.5 rounded-xl border border-emerald-800/50 bg-emerald-950/20 p-3.5">
-                <label className="flex cursor-pointer items-center justify-between gap-2 text-xs font-bold text-emerald-300 select-none">
-                  <span className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={lineEnabled}
-                      onChange={(e) => setLineEnabled(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-emerald-500"
-                    />
-                    LINE Messaging API
-                  </span>
-                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
-                    ฟรี 300 ข้อความ/เดือน
-                  </span>
-                </label>
-                <div className="space-y-2">
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-slate-300">
-                      <span>Channel Access Token</span>
-                      {notifySettings?.has_line_token && (
-                        <span className="text-emerald-400">
-                          บันทึกแล้ว ({notifySettings.line_token_preview})
-                        </span>
-                      )}
-                    </div>
-                    <input
-                      type="password"
-                      value={lineTokenInput}
-                      onChange={(e) => setLineTokenInput(e.target.value)}
-                      placeholder={
-                        notifySettings?.has_line_token
-                          ? 'เว้นว่างไว้ถ้าไม่ต้องการเปลี่ยน Token'
-                          : 'วาง Long-lived Channel Access Token'
-                      }
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-slate-300">User ID หรือ Group ID</label>
-                    <input
-                      type="text"
-                      value={lineToIdInput}
-                      onChange={(e) => setLineToIdInput(e.target.value)}
-                      placeholder="เช่น Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-                  <p className="text-[10px] leading-relaxed text-slate-400">
-                    วิธีหาค่า: (1) สร้าง LINE OA + เปิด Messaging API บน LINE Developers (2) คัดลอก
-                    Channel Access Token (3) คัดลอก Your user ID จากแท็บ Basic settings
-                  </p>
-                </div>
               </div>
 
               {/* Telegram Bot */}
               <div className="space-y-2.5 rounded-xl border border-sky-800/50 bg-sky-950/20 p-3.5">
-                <label className="flex cursor-pointer items-center justify-between gap-2 text-xs font-bold text-sky-300 select-none">
-                  <span className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={tgEnabled}
-                      onChange={(e) => setTgEnabled(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-sky-500"
-                    />
-                    Telegram Bot (แนะนำ)
-                  </span>
+                <div className="flex items-center justify-between gap-2 text-xs font-bold text-sky-300">
+                  <span>Telegram Bot</span>
                   <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
                     ฟรีไม่จำกัดข้อความ
                   </span>
-                </label>
+                </div>
                 <div className="space-y-2">
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[11px] text-slate-300">
@@ -1955,10 +1871,11 @@ export default function App() {
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                     />
                   </div>
-                  <p className="text-[10px] leading-relaxed text-slate-400">
-                    วิธีหาค่า: (1) ทัก @BotFather พิมพ์ /newbot เพื่อรับ Bot Token แล้วกด Start แชทบอท
-                    (2) ทัก @userinfobot เพื่อดู Chat ID ของตัวเอง
-                  </p>
+                  <div className="space-y-1 rounded-lg bg-slate-950/60 p-2.5 text-[10px] leading-relaxed text-slate-400">
+                    <div>1. ทัก <strong className="text-slate-200">@BotFather</strong> พิมพ์ <code className="text-sky-300">/newbot</code> เพื่อรับ Bot Token</div>
+                    <div>2. เปิดแชทบอทที่สร้างแล้วกด <strong className="text-slate-200">Start</strong></div>
+                    <div>3. ทัก <strong className="text-slate-200">@userinfobot</strong> เพื่อดู <strong className="text-slate-200">Chat ID</strong> แล้วนำมาวางด้านบน</div>
+                  </div>
                 </div>
               </div>
 
@@ -1978,7 +1895,7 @@ export default function App() {
                 <button
                   type="submit"
                   disabled={savingNotify || testingNotify}
-                  className="rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                  className="rounded-xl bg-sky-600 py-2.5 text-xs font-bold text-white transition hover:bg-sky-500 disabled:opacity-50"
                 >
                   {savingNotify ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่า'}
                 </button>
