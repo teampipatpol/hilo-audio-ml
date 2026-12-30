@@ -428,6 +428,62 @@ export async function trainModel(options?: {
   throw new Error('ไม่สามารถเริ่มงานเทรนโมเดลได้')
 }
 
+export interface NotifySettings {
+  enabled: boolean
+  only_actionable: boolean
+  line_enabled: boolean
+  has_line_token: boolean
+  line_token_preview: string
+  line_to_id: string
+  telegram_enabled: boolean
+  has_telegram_token: boolean
+  telegram_token_preview: string
+  telegram_chat_id: string
+}
+
+export interface NotifySettingsPayload {
+  enabled?: boolean
+  only_actionable?: boolean
+  line_enabled?: boolean
+  line_channel_access_token?: string
+  line_to_id?: string
+  clear_line_token?: boolean
+  telegram_enabled?: boolean
+  telegram_bot_token?: string
+  telegram_chat_id?: string
+  clear_telegram_token?: boolean
+}
+
+export interface NotifyTestResponse {
+  ok: boolean
+  results: Record<string, { ok: boolean; error?: string }>
+  detail: string
+}
+
+export async function fetchNotifySettings(): Promise<NotifySettings> {
+  const res = await fetch('/api/notify/settings', {
+    headers: authHeaders(),
+  })
+  return handleResponse<NotifySettings>(res)
+}
+
+export async function updateNotifySettings(payload: NotifySettingsPayload): Promise<NotifySettings> {
+  const res = await fetch('/api/notify/settings', {
+    method: 'PUT',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  return handleResponse<NotifySettings>(res)
+}
+
+export async function testNotifySettings(): Promise<NotifyTestResponse> {
+  const res = await fetch('/api/notify/test', {
+    method: 'POST',
+    headers: authHeaders(),
+  })
+  return handleResponse<NotifyTestResponse>(res)
+}
+
 export async function predictAudio(
   audioBlob: Blob,
   options?: {

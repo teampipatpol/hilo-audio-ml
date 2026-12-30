@@ -31,6 +31,12 @@ from .ml import (
     sanitize_engine,
     train_models,
 )
+from .notify import (
+    dispatch_prediction_notification,
+    get_public_notify_settings,
+    save_notify_settings,
+    send_test_notification,
+)
 from .storage import is_cloud_enabled
 
 app = FastAPI(title="Hi-Lo Multimodal ML API", version="0.3.0")
@@ -54,6 +60,19 @@ class TrainRequest(BaseModel):
     use_recency: bool = True
     engine: str = "v5"
     async_mode: bool = False
+
+
+class NotifySettingsRequest(BaseModel):
+    enabled: bool | None = None
+    only_actionable: bool | None = None
+    line_enabled: bool | None = None
+    line_channel_access_token: str | None = None
+    line_to_id: str | None = None
+    clear_line_token: bool | None = None
+    telegram_enabled: bool | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    clear_telegram_token: bool | None = None
 
 
 _TRAIN_LOCK = threading.Lock()
@@ -386,6 +405,24 @@ def get_train_status(
         return _public_job_snapshot(job)
 
 
+@app.get("/api/notify/settings")
+def api_get_notify_settings(user: str = Depends(get_current_user)):
+    return get_public_notify_settings(user)
+
+
+@app.put("/api/notify/settings")
+def api_update_notify_settings(
+    body: NotifySettingsRequest,
+    user: str = Depends(get_current_user),
+):
+    return save_notify_settings(user, body.model_dump(exclude_none=True))
+
+
+@app.post("/api/notify/test")
+def api_test_notify(user: str = Depends(get_current_user)):
+    return send_test_notification(user)
+
+
 @app.post("/api/predict")
 async def run_predict(
     audio: UploadFile = File(...),
@@ -403,7 +440,7 @@ async def run_predict(
     motion_obj = _parse_optional_json(motion)
     prev_obj = _parse_optional_json(prev_dice)
     try:
-        return await run_in_threadpool(
+        res = await run_in_threadpool(
             predict_audio,
             user,
             raw,
@@ -417,6 +454,8 @@ async def run_predict(
             _parse_optional_int(front_face),
             sanitize_engine(engine),
         )
+        dispatch_prediction_notification(user, res)
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
